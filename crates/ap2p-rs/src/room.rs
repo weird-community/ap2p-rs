@@ -788,7 +788,7 @@ impl Room {
         }
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CtrlMsg>();
         let (evt_tx, evt_rx) = mpsc::channel::<RoomEvent>(512);
-        let (rtc_tx, mut rtc_rx) = mpsc::unbounded_channel::<RtcEvent>();
+        let (rtc_tx, mut rtc_rx) = mpsc::unbounded_channel::<(u64, RtcEvent)>();
         let close_notify = Arc::new(Notify::new());
         let close_bg = close_notify.clone();
         let closing = Arc::new(AtomicBool::new(false));
@@ -824,7 +824,40 @@ impl Room {
             let mut rng = OsRng;
             let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
             let mut ping = tokio::time::interval(Duration::from_secs(20));
-            let mut active_rtc_peers: HashSet<String> = HashSet::new();
+            #[derive(Default)]
+            struct ActiveRtcPeers {
+                active: HashSet<String>,
+                next_gen: u64,
+                gens: HashMap<String, u64>,
+                forwarders: HashMap<String, tokio::task::JoinHandle<()>>,
+            }
+            impl ActiveRtcPeers {
+                fn next_for(&mut self, peer_id: &str) -> u64 {
+                    self.next_gen = self.next_gen.wrapping_add(1).max(1);
+                    let g = self.next_gen;
+                    self.gens.insert(peer_id.to_string(), g);
+                    self.active.insert(peer_id.to_string());
+                    g
+                }
+                fn invalidate(&mut self, peer_id: &str) {
+                    self.next_gen = self.next_gen.wrapping_add(1).max(1);
+                    self.gens.insert(peer_id.to_string(), self.next_gen);
+                    self.active.remove(peer_id);
+                    if let Some(h) = self.forwarders.remove(peer_id) {
+                        h.abort();
+                    }
+                }
+                fn is_current(&self, peer_id: &str, gen: u64) -> bool {
+                    self.gens.get(peer_id).copied() == Some(gen)
+                }
+                fn drain_close(&mut self) -> Vec<String> {
+                    for (_, h) in self.forwarders.drain() {
+                        h.abort();
+                    }
+                    self.active.drain().collect()
+                }
+            }
+            let mut active_rtc_peers = ActiveRtcPeers::default();
             let mut endpoint_rosters: HashMap<usize, Vec<String>> = HashMap::new();
             let mut pending_initial_eps = pending_initial_eps;
             let mut last_rev_gen = initial_rev_gen;
@@ -1061,7 +1094,7 @@ impl Room {
                 open_sinks: &HashMap<usize, (u64, mpsc::Sender<WsOut>)>,
                 endpoint_rosters: &HashMap<usize, Vec<String>>,
                 rtc: &Option<Arc<dyn RtcBackend>>,
-                rtc_tx: &mpsc::UnboundedSender<RtcEvent>,
+                rtc_tx: &mpsc::UnboundedSender<(u64, RtcEvent)>,
                 evt_tx: &mpsc::Sender<RoomEvent>,
                 close_bg: &Arc<Notify>,
                 closing_bg: &Arc<AtomicBool>,
@@ -1074,7 +1107,7 @@ impl Room {
                 revocations: &Option<Arc<Mutex<RevocationStore>>>,
                 _last_rev_gen: &mut u64,
                 _cfg_for_rev: &NamespaceConfig,
-                active_rtc_peers: &mut HashSet<String>,
+                active_rtc_peers: &mut ActiveRtcPeers,
                 engine: &mut RoomEngine,
             ) -> bool {
                 *verified_bg.lock().unwrap_or_else(|e| e.into_inner()) = engine.verified_peers();
@@ -1108,13 +1141,29 @@ impl Room {
                             ice_restart,
                         } => {
                             if let Some(ref b) = rtc {
-                                active_rtc_peers.insert(peer_id.clone());
+                                if active_rtc_peers.active.contains(&peer_id) {
+                                    b.close_peer(&peer_id);
+                                }
+                                if let Some(prev) = active_rtc_peers.forwarders.remove(&peer_id) {
+                                    prev.abort();
+                                }
+                                let pc_gen = active_rtc_peers.next_for(&peer_id);
+                                let (pc_tx, mut pc_rx) = mpsc::unbounded_channel::<RtcEvent>();
+                                let out_tx = rtc_tx.clone();
+                                let handle = tokio::spawn(async move {
+                                    while let Some(ev) = pc_rx.recv().await {
+                                        if out_tx.send((pc_gen, ev)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                active_rtc_peers.forwarders.insert(peer_id.clone(), handle);
                                 b.create_peer(
                                     &peer_id,
                                     &channel_label,
                                     relay_only,
                                     ice_restart,
-                                    rtc_tx.clone(),
+                                    pc_tx,
                                 );
                             }
                         }
@@ -1155,7 +1204,7 @@ impl Room {
                             }
                         }
                         RoomCommand::ClosePeerConnection { peer_id } => {
-                            active_rtc_peers.remove(&peer_id);
+                            active_rtc_peers.invalidate(&peer_id);
                             if let Some(ref b) = rtc {
                                 b.close_peer(&peer_id);
                             }
@@ -1394,7 +1443,7 @@ impl Room {
                 engine: &mut RoomEngine,
                 rng: &mut OsRng,
                 rtc: &Option<Arc<dyn RtcBackend>>,
-                rtc_tx: &mpsc::UnboundedSender<RtcEvent>,
+                rtc_tx: &mpsc::UnboundedSender<(u64, RtcEvent)>,
                 evt_tx: &mpsc::Sender<RoomEvent>,
                 close_bg: &Arc<Notify>,
                 closing_bg: &Arc<AtomicBool>,
@@ -1407,7 +1456,7 @@ impl Room {
                 revocations: &Option<Arc<Mutex<RevocationStore>>>,
                 last_rev_gen: &mut u64,
                 cfg_for_rev: &NamespaceConfig,
-                active_rtc_peers: &mut HashSet<String>,
+                active_rtc_peers: &mut ActiveRtcPeers,
                 allows_direct: &Option<AllowsDirectFn>,
                 ws_closed_emitted: &mut bool,
                 auto_reconnect: bool,
@@ -1765,18 +1814,17 @@ impl Room {
                                         },
                                     );
                                     let mut extra_trust = Vec::new();
-                                    if let Some(ref pred) = allows_direct {
-                                        for cmd in &cmds {
-                                            if let RoomCommand::EmitPeerVerified {
-                                                peer_id,
-                                                identity,
-                                                ..
-                                            } = cmd
-                                            {
-                                                if pred(peer_id, identity.as_ref()) {
-                                                    extra_trust.push(peer_id.clone());
-                                                }
-                                            }
+                                    for cmd in &cmds {
+                                        if let RoomCommand::EmitPeerVerified {
+                                            peer_id,
+                                            identity,
+                                            ..
+                                        } = cmd
+                                        {
+                                            let trusted = allows_direct
+                                                .as_ref()
+                                                .is_some_and(|pred| pred(peer_id, identity.as_ref()));
+                                            extra_trust.push((peer_id.clone(), trusted));
                                         }
                                     }
                                     if !dispatch(
@@ -1804,13 +1852,13 @@ impl Room {
                                     {
                                         return false;
                                     }
-                                    for pid in extra_trust {
+                                    for (pid, trusted) in extra_trust {
                                         let tcmds = engine.handle_input(
                                             now_ms(),
                                             rng,
                                             RoomInput::SetPeerDirectTrust {
                                                 peer_id: pid,
-                                                trusted: true,
+                                                trusted,
                                             },
                                         );
                                         if !dispatch(
@@ -1900,7 +1948,19 @@ impl Room {
 
             while running {
                 tokio::select! {
-                    Some(rtc_ev) = rtc_rx.recv() => {
+                    Some((pc_gen, rtc_ev)) = rtc_rx.recv() => {
+                        let ev_pid = match &rtc_ev {
+                            RtcEvent::LocalOffer { peer_id, .. }
+                            | RtcEvent::LocalAnswer { peer_id, .. }
+                            | RtcEvent::LocalIceCandidate { peer_id, .. }
+                            | RtcEvent::DcOpen { peer_id }
+                            | RtcEvent::DcClosed { peer_id }
+                            | RtcEvent::DcText { peer_id, .. }
+                            | RtcEvent::DcBinary { peer_id, .. } => peer_id.as_str(),
+                        };
+                        if !active_rtc_peers.is_current(ev_pid, pc_gen) {
+                            continue;
+                        }
                         let dc_pid = match &rtc_ev {
                             RtcEvent::DcOpen { peer_id } | RtcEvent::DcClosed { peer_id } => Some(peer_id.clone()),
                             _ => None,
@@ -2226,7 +2286,7 @@ impl Room {
             }
 
             if let Some(ref b) = rtc {
-                for pid in active_rtc_peers.drain() {
+                for pid in active_rtc_peers.drain_close() {
                     b.close_peer(&pid);
                 }
             }

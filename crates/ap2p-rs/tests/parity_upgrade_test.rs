@@ -213,6 +213,76 @@ async fn relay_error_fatal_pause_and_wake() {
     server.abort();
 }
 
+#[tokio::test]
+async fn wake_cancels_stalled_in_flight_connect() {
+    let (relay_url, server) = start_mock_relay(Arc::new(Mutex::new(None))).await;
+    let relay_port: u16 = relay_url
+        .split(':')
+        .nth(2)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pump_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let fwd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fwd_port = fwd_listener.local_addr().unwrap().port();
+    let stall_bg = stall.clone();
+    let handles_bg = pump_handles.clone();
+    let fwd_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut client, _)) = fwd_listener.accept().await {
+            if stall_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                held.push(client);
+                continue;
+            }
+            let h = tokio::spawn(async move {
+                if let Ok(mut upstream) =
+                    tokio::net::TcpStream::connect(("127.0.0.1", relay_port)).await
+                {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+            handles_bg.lock().unwrap().push(h);
+        }
+    });
+    let cfg = NamespaceConfig::new("org.example.rs-stall/v1").unwrap();
+    let sec = RoomSecret::from_bytes(vec![0x78; 32]).unwrap();
+    let (room, mut evs) = Room::connect(RoomOptions::new(
+        &format!("ws://127.0.0.1:{fwd_port}/ws"),
+        cfg,
+        sec,
+    ))
+    .await
+    .unwrap();
+    recv_until(&mut evs, |e| {
+        matches!(e, RoomEvent::ConnectionStatus(RoomConnectionStatus::Joined { .. }))
+    })
+    .await;
+    stall.store(true, std::sync::atomic::Ordering::SeqCst);
+    for h in pump_handles.lock().unwrap().drain(..) {
+        h.abort();
+    }
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    stall.store(false, std::sync::atomic::Ordering::SeqCst);
+    let t0 = std::time::Instant::now();
+    room.wake().await.unwrap();
+    recv_until(&mut evs, |e| {
+        matches!(e, RoomEvent::ConnectionStatus(RoomConnectionStatus::Joined { .. }))
+    })
+    .await;
+    assert!(t0.elapsed() < Duration::from_millis(2500));
+    room.close().await;
+    for h in pump_handles.lock().unwrap().drain(..) {
+        h.abort();
+    }
+    fwd_task.abort();
+    server.abort();
+}
+
 async fn read_http_req(stream: &mut tokio::net::TcpStream) -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
     let mut buf = vec![0u8; 65_536];
     let mut total = 0usize;
