@@ -26,7 +26,7 @@ use crate::crdt::{BlobDescriptor, BlobStore};
 use crate::net::{http_request_with_limit, http_request_with_timeouts, is_onion_url, ProxyConfig};
 use crate::rng::OsRng;
 
-pub const DEFAULT_MAX_STREAM_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_STREAM_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_BLOB_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_BLOB_CHUNKS: usize = 16_384;
 pub const MAX_BLOCK_RESPONSE_BYTES: usize = 1_052_672;

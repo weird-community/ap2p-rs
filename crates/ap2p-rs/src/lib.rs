@@ -13,6 +13,7 @@ pub mod pins;
 pub mod rng;
 pub mod room;
 pub mod rtc;
+pub mod turn;
 
 pub use ap2p_core::identity::{
     encode_invite_fragment, encode_multi_invite_fragment, parse_invite_fragment,
@@ -24,8 +25,8 @@ pub use ap2p_core::{
     verify_device_link_request, verify_revocation_tombstone, CoreError, CoverSchedule,
     CoverTrafficConfig, DelegationCert, DeviceLinkRequest, EntropySource, Fingerprint,
     HybridIdentity, IpPrivacy, MailboxRotation, NamespaceConfig, OpenOutcome, PeerDelegationInfo,
-    PrivateBundle, PublicBundle, RevocationStore, RevocationTombstone, RoomLimits, RoomSecret,
-    SealedStateGuard, Session, CAP_ALL, CAP_MAILBOX, CAP_ROOM, CAP_SESSION,
+    PeerPublicKeys, PrivateBundle, PublicBundle, RevocationStore, RevocationTombstone, RoomLimits,
+    RoomSecret, SealedStateGuard, Session, CAP_ALL, CAP_MAILBOX, CAP_ROOM, CAP_SESSION,
 };
 pub use crdt::{
     decode_ap2c_frame, decode_segment_body, encode_ap2c_frame, encode_segment_body, is_ap2c_frame,
@@ -33,7 +34,11 @@ pub use crdt::{
     CrdtSync, CrdtSyncOptions, LwwMapCrdt, MemoryBlobStore,
 };
 pub use custody::KeyfileCustody;
-pub use mailbox::{MailboxClient, MailboxEndpoint};
+pub use mailbox::{
+    CustomMailboxTokenProvider, MailboxClient, MailboxEndpoint, MailboxEnvelope,
+    MailboxReplayOptions, MailboxReplayPage, MailboxToken, MailboxTokenProvider,
+    OpenMintMailboxTokenProvider,
+};
 pub use media::{
     decode_sframe_header, encode_sframe_header, format_u64_hex, make_sframe_kid, parse_u64_hex,
     split_sframe_kid, DerivedSFrameKey, FrameDecryptor, FrameEncryptor, MediaEpochKey,
@@ -42,8 +47,12 @@ pub use media::{
 pub use net::{http_request, http_request_with_limit, ws_connect, HttpResponse, ProxyConfig};
 pub use pins::{BlobReceiver, BlobSender, PinBlobStore, PinClient, PinEndpoint};
 pub use rng::{generate_peer_id, OsRng};
-pub use room::{Room, RoomEndpoint, RoomEvent, RoomOptions};
+pub use room::{
+    PeerIdentityInfo, PeerTransport, Room, RoomConnectionStatus, RoomEndpoint, RoomError,
+    RoomEvent, RoomOptions,
+};
 pub use rtc::{LoopbackRtcBackend, LoopbackRtcRegistry, RtcBackend, RtcEvent};
+pub use turn::{TurnCredentialsProvider, TurnIceServer};
 
 fn now_unix_s() -> u64 {
     std::time::SystemTime::now()

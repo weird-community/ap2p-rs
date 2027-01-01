@@ -136,6 +136,8 @@ async fn sframe_vectors_and_room_media_encryptor_decryptor() {
         allows_direct: None,
         revocations: None,
         pinned_roots: vec![],
+        auto_reconnect: true,
+        max_reconnect_delay: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -157,6 +159,8 @@ async fn sframe_vectors_and_room_media_encryptor_decryptor() {
         allows_direct: None,
         revocations: None,
         pinned_roots: vec![],
+        auto_reconnect: true,
+        max_reconnect_delay: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();

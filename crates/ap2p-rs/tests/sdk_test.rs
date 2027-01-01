@@ -554,7 +554,7 @@ async fn room_and_mailbox_device_delegation_and_revocation() {
     let mut verified_del = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(ap2p_rs::RoomEvent::PeerVerified { peer_id, identity, delegation })) =
+        if let Ok(Some(ap2p_rs::RoomEvent::PeerVerified { peer_id, identity, delegation, .. })) =
             tokio::time::timeout(Duration::from_millis(200), e_bob.recv()).await
         {
             if peer_id == dev_pid {

@@ -23,6 +23,7 @@ Native async Rust SDK for the white-label AP2P E2E v1 protocol, built directly o
 - **Opt-in cover traffic:** `CoverTrafficConfig` (`CoverSchedule::Steady` or `Poisson`) emits padded AEAD-encrypted chaff frames driven by room ticks.
 - **Multi-device delegation & revocation:** root `HybridIdentity` signs `DelegationCert`s from `DeviceLinkRequest`s (verified with `pairing_safety_number`) and propagates monotonic `RevocationTombstone`s via `RevocationStore`.
 - **Post-quantum E2E media (`SFrame`):** RFC 9605 `AES_256_GCM_SHA512_128` frame encryption bound to verified room sender keys via `MediaEpochKey`, `SFrameSender`, `SFrameReceiver`, `FrameEncryptor`, and `FrameDecryptor`.
+- **Full SDK parity:** pairwise unicast (`send_json_to` / `send_binary_to` / `send_blob`), raw key-seed import (`HybridIdentity::from_key_seeds`), verified peer keys and transport status (`peer_public_keys`, `peer_identity`, `peer_transport`), auto-reconnect with `wake()` and `RelayError`, persistent mailbox cursors / `poll_messages` / paged `replay` / shared `OpenMintMailboxTokenProvider`, `64 MiB` default stream ceiling, and `TurnCredentialsProvider`.
 
 ## Verification
 

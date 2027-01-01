@@ -1,15 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ap2p_core::chunking::DropReason;
 use ap2p_core::delegation::verify_revocation_tombstone;
 use ap2p_core::{
     CoreError, CoverTrafficConfig, Fingerprint, HybridIdentity, IpPrivacy, MediaEpochKey,
-    MediaRtcPolicy, NamespaceConfig, PeerDelegationInfo, RevocationStore, RevocationTombstone,
-    RoomCommand, RoomEngine, RoomInput, RoomLimits, RoomSecret,
+    MediaRtcPolicy, NamespaceConfig, PeerDelegationInfo, PeerPublicKeys, RevocationStore,
+    RevocationTombstone, RoomCommand, RoomEngine, RoomInput, RoomLimits, RoomSecret,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::net::{is_onion_url, ws_connect, ProxyConfig};
+use crate::pins::BlobSender;
 use crate::rng::{generate_peer_id, OsRng};
 use crate::rtc::{RtcBackend, RtcEvent};
 
@@ -29,6 +30,112 @@ fn now_ms() -> u64 {
 
 const MAX_ROSTER_PEERS: usize = 4096;
 const MULTI_CONNECT_SETTLE: Duration = Duration::from_millis(250);
+const FATAL_RELAY_ERROR_CODES: &[&str] = &[
+    "room-full",
+    "too-many-rooms",
+    "origin-not-allowed",
+    "invalid-room",
+    "invalid-peer",
+    "app-suspended",
+];
+
+fn is_fatal_relay_error(code: &str) -> bool {
+    FATAL_RELAY_ERROR_CODES.contains(&code)
+}
+
+/// Typed error returned by `Room` unicast operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomError {
+    PeerNotFound(String),
+    Custody(String),
+    InvalidArgument(String),
+    Transport(String),
+}
+
+impl std::fmt::Display for RoomError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PeerNotFound(p) => write!(f, "peer not found: {p}"),
+            Self::Custody(m) => write!(f, "custody error: {m}"),
+            Self::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
+            Self::Transport(m) => write!(f, "transport error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for RoomError {}
+
+impl From<RoomError> for io::Error {
+    fn from(e: RoomError) -> Self {
+        match e {
+            RoomError::PeerNotFound(_) => io::Error::new(io::ErrorKind::NotFound, e.to_string()),
+            RoomError::Custody(_) => io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()),
+            RoomError::InvalidArgument(_) => {
+                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
+            }
+            RoomError::Transport(_) => io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()),
+        }
+    }
+}
+
+/// Combined verified peer identity record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerIdentityInfo {
+    pub fingerprint: Fingerprint,
+    pub public_keys: PeerPublicKeys,
+    pub delegation: Option<PeerDelegationInfo>,
+}
+
+/// Active transport path for a verified peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerTransport {
+    Signaling,
+    RelayedRtc,
+    DirectRtc,
+}
+
+impl PeerTransport {
+    pub fn from_core(s: &str) -> Option<Self> {
+        match s {
+            "signaling" => Some(Self::Signaling),
+            "relayed_rtc" => Some(Self::RelayedRtc),
+            "direct_rtc" => Some(Self::DirectRtc),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Signaling => "signaling",
+            Self::RelayedRtc => "relayed_rtc",
+            Self::DirectRtc => "direct_rtc",
+        }
+    }
+
+    pub fn is_webrtc(&self) -> bool {
+        !matches!(self, Self::Signaling)
+    }
+
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::DirectRtc)
+    }
+}
+
+/// Connection lifecycle state emitted by a `Room`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomConnectionStatus {
+    Connecting,
+    Joined {
+        active_endpoints: usize,
+        total_endpoints: usize,
+    },
+    Reconnecting {
+        attempt: u32,
+    },
+    Closed {
+        reason: String,
+    },
+}
 
 /// Predicate determining whether direct peer-to-peer WebRTC is allowed for a peer ID
 /// (and optional verified hybrid identity fingerprint).
@@ -99,6 +206,10 @@ pub struct RoomOptions {
     pub revocations: Option<Arc<Mutex<RevocationStore>>>,
     /// Optional root fingerprints pinned in the room's revocation store.
     pub pinned_roots: Vec<String>,
+    /// Automatically reconnect dropped signaling endpoints with exponential backoff + jitter.
+    pub auto_reconnect: bool,
+    /// Maximum delay between reconnect attempts.
+    pub max_reconnect_delay: Duration,
 }
 
 impl RoomOptions {
@@ -121,6 +232,8 @@ impl RoomOptions {
             allows_direct: None,
             revocations: None,
             pinned_roots: Vec::new(),
+            auto_reconnect: true,
+            max_reconnect_delay: Duration::from_secs(30),
         }
     }
 
@@ -147,11 +260,23 @@ impl RoomOptions {
             allows_direct: None,
             revocations: None,
             pinned_roots: Vec::new(),
+            auto_reconnect: true,
+            max_reconnect_delay: Duration::from_secs(30),
         }
     }
 
     pub fn with_cover_traffic(mut self, cfg: CoverTrafficConfig) -> Self {
         self.limits.cover_traffic = cfg;
+        self
+    }
+
+    pub fn with_auto_reconnect(mut self, auto_reconnect: bool) -> Self {
+        self.auto_reconnect = auto_reconnect;
+        self
+    }
+
+    pub fn with_max_reconnect_delay(mut self, delay: Duration) -> Self {
+        self.max_reconnect_delay = delay.max(Duration::from_millis(250));
         self
     }
 
@@ -218,7 +343,18 @@ pub enum RoomEvent {
     PeerVerified {
         peer_id: String,
         identity: Option<Fingerprint>,
+        public_keys: Option<PeerPublicKeys>,
         delegation: Option<PeerDelegationInfo>,
+    },
+    PeerTransportChanged {
+        peer_id: String,
+        transport: PeerTransport,
+    },
+    ConnectionStatus(RoomConnectionStatus),
+    RelayError {
+        code: String,
+        message: Option<String>,
+        endpoint_index: usize,
     },
     IdentityRevoked {
         root: Fingerprint,
@@ -263,6 +399,17 @@ pub enum RoomEvent {
 enum CtrlMsg {
     SendJson(Value),
     SendBinary(Vec<u8>),
+    SendJsonTo {
+        to: String,
+        payload: Value,
+        tx: oneshot::Sender<Result<(), RoomError>>,
+    },
+    SendBinaryTo {
+        to: String,
+        data: Vec<u8>,
+        tx: oneshot::Sender<Result<(), RoomError>>,
+    },
+    Wake(oneshot::Sender<()>),
     SendRevocation(RevocationTombstone),
     IngestRevocation(RevocationTombstone),
     PinRoot(String),
@@ -303,19 +450,22 @@ enum WsOut {
 enum WsIn {
     Opened {
         idx: usize,
+        gen: u64,
         tx: mpsc::Sender<WsOut>,
     },
     Failed {
-        #[allow(dead_code)]
         idx: usize,
+        gen: u64,
         err: io::Error,
     },
     Text {
         idx: usize,
+        gen: u64,
         text: String,
     },
     Closed {
         idx: usize,
+        gen: u64,
     },
 }
 
@@ -356,6 +506,7 @@ fn union_rosters(
 
 fn spawn_endpoint(
     idx: usize,
+    gen: u64,
     ep: RoomEndpoint,
     room_id: String,
     peer_id: String,
@@ -372,7 +523,7 @@ fn spawn_endpoint(
         {
             Ok(w) => w,
             Err(err) => {
-                let _ = ws_in_tx.send(WsIn::Failed { idx, err }).await;
+                let _ = ws_in_tx.send(WsIn::Failed { idx, gen, err }).await;
                 return;
             }
         };
@@ -386,13 +537,22 @@ fn spawn_endpoint(
             let _ = ws_in_tx
                 .send(WsIn::Failed {
                     idx,
+                    gen,
                     err: io::Error::other(format!("ws join send failed: {e}")),
                 })
                 .await;
             return;
         }
         let (out_tx, mut out_rx) = mpsc::channel::<WsOut>(4096);
-        if ws_in_tx.send(WsIn::Opened { idx, tx: out_tx }).await.is_err() {
+        if ws_in_tx
+            .send(WsIn::Opened {
+                idx,
+                gen,
+                tx: out_tx,
+            })
+            .await
+            .is_err()
+        {
             let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
             let _ = ws_sink.close().await;
             return;
@@ -418,7 +578,7 @@ fn spawn_endpoint(
         while let Some(item) = ws_stream.next().await {
             match item {
                 Ok(Message::Text(text)) => {
-                    if ws_in_tx.send(WsIn::Text { idx, text }).await.is_err() {
+                    if ws_in_tx.send(WsIn::Text { idx, gen, text }).await.is_err() {
                         break;
                     }
                 }
@@ -427,7 +587,7 @@ fn spawn_endpoint(
             }
         }
         writer.abort();
-        let _ = ws_in_tx.send(WsIn::Closed { idx }).await;
+        let _ = ws_in_tx.send(WsIn::Closed { idx, gen }).await;
     })
 }
 
@@ -441,6 +601,9 @@ pub struct Room {
     closing: Arc<AtomicBool>,
     verified: Arc<Mutex<Vec<String>>>,
     delegations: Arc<Mutex<HashMap<String, PeerDelegationInfo>>>,
+    peer_keys: Arc<Mutex<HashMap<String, PeerPublicKeys>>>,
+    peer_fps: Arc<Mutex<HashMap<String, Fingerprint>>>,
+    peer_transports: Arc<Mutex<HashMap<String, PeerTransport>>>,
     cfg: NamespaceConfig,
     self_root: Option<Fingerprint>,
     self_cert_expires_at: Option<u64>,
@@ -535,24 +698,37 @@ impl Room {
         let pubsub_topic = engine.pubsub_topic().to_string();
         let tick_ms = engine.recommended_tick_ms();
         let total_endpoints = endpoints.len();
+        let auto_reconnect = opts.auto_reconnect;
+        let max_reconnect_delay = opts.max_reconnect_delay;
+        let endpoints_bg = endpoints.clone();
+        let next_gen = Arc::new(AtomicU64::new(1));
 
         let (ws_in_tx, mut ws_in_rx) = mpsc::channel::<WsIn>(256);
-        let mut endpoint_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(total_endpoints);
+        let ws_in_tx_bg = ws_in_tx.clone();
+        let mut endpoint_tasks: HashMap<usize, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut socket_gens: HashMap<usize, u64> = HashMap::new();
+        let mut socket_opened_at: HashMap<usize, Instant> = HashMap::new();
         for (idx, ep) in endpoints.into_iter().enumerate() {
-            endpoint_tasks.push(spawn_endpoint(
+            let gen = next_gen.fetch_add(1, Ordering::Relaxed);
+            socket_gens.insert(idx, gen);
+            endpoint_tasks.insert(
                 idx,
-                ep,
-                room_id.clone(),
-                peer_id.clone(),
-                ws_in_tx.clone(),
-            ));
+                spawn_endpoint(
+                    idx,
+                    gen,
+                    ep,
+                    room_id.clone(),
+                    peer_id.clone(),
+                    ws_in_tx.clone(),
+                ),
+            );
         }
-        drop(ws_in_tx);
 
-        let mut open_sinks: HashMap<usize, mpsc::Sender<WsOut>> = HashMap::new();
+        let mut open_sinks: HashMap<usize, (u64, mpsc::Sender<WsOut>)> = HashMap::new();
         let mut buffered_events: Vec<WsIn> = Vec::new();
         let mut settled = 0usize;
         let mut last_err: Option<io::Error> = None;
+        let mut failed_initial: Vec<usize> = Vec::new();
         let mut settle_deadline: Option<tokio::time::Instant> = None;
 
         while settled < total_endpoints {
@@ -562,12 +738,14 @@ impl Room {
                     ev_opt = ws_in_rx.recv() => {
                         let Some(ev) = ev_opt else { break; };
                         match ev {
-                            WsIn::Opened { idx, tx } => {
-                                open_sinks.insert(idx, tx);
+                            WsIn::Opened { idx, gen, tx } => {
+                                open_sinks.insert(idx, (gen, tx));
+                                socket_opened_at.insert(idx, Instant::now());
                                 settled += 1;
                             }
-                            WsIn::Failed { err, .. } => {
+                            WsIn::Failed { idx, err, .. } => {
                                 last_err = Some(err);
+                                failed_initial.push(idx);
                                 settled += 1;
                             }
                             other => buffered_events.push(other),
@@ -577,15 +755,17 @@ impl Room {
             } else {
                 let Some(ev) = ws_in_rx.recv().await else { break; };
                 match ev {
-                    WsIn::Opened { idx, tx } => {
-                        open_sinks.insert(idx, tx);
+                    WsIn::Opened { idx, gen, tx } => {
+                        open_sinks.insert(idx, (gen, tx));
+                        socket_opened_at.insert(idx, Instant::now());
                         settled += 1;
                         if total_endpoints > 1 && settled < total_endpoints {
                             settle_deadline = Some(tokio::time::Instant::now() + MULTI_CONNECT_SETTLE);
                         }
                     }
-                    WsIn::Failed { err, .. } => {
+                    WsIn::Failed { idx, err, .. } => {
                         last_err = Some(err);
+                        failed_initial.push(idx);
                         settled += 1;
                     }
                     other => buffered_events.push(other),
@@ -594,13 +774,18 @@ impl Room {
         }
 
         if open_sinks.is_empty() {
-            for t in endpoint_tasks {
+            for (_, t) in endpoint_tasks {
                 t.abort();
             }
             return Err(last_err.unwrap_or_else(|| io::Error::other("all room endpoints failed")));
         }
 
-        let pending_initial = total_endpoints.saturating_sub(settled);
+        let mut pending_initial_eps: HashSet<usize> = HashSet::new();
+        for idx in 0..total_endpoints {
+            if !open_sinks.contains_key(&idx) && !failed_initial.contains(&idx) {
+                pending_initial_eps.insert(idx);
+            }
+        }
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CtrlMsg>();
         let (evt_tx, evt_rx) = mpsc::channel::<RoomEvent>(512);
         let (rtc_tx, mut rtc_rx) = mpsc::unbounded_channel::<RtcEvent>();
@@ -613,11 +798,26 @@ impl Room {
         let delegations: Arc<Mutex<HashMap<String, PeerDelegationInfo>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let delegations_bg = delegations.clone();
+        let peer_keys: Arc<Mutex<HashMap<String, PeerPublicKeys>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let peer_keys_bg = peer_keys.clone();
+        let peer_fps: Arc<Mutex<HashMap<String, Fingerprint>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let peer_fps_bg = peer_fps.clone();
+        let peer_transports: Arc<Mutex<HashMap<String, PeerTransport>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let peer_transports_bg = peer_transports.clone();
         let self_del_revoked = Arc::new(AtomicBool::new(false));
         let self_del_revoked_bg = self_del_revoked.clone();
         let rtc = opts.rtc;
         let allows_direct = opts.allows_direct;
         let self_pid_bg = peer_id.clone();
+        let room_id_bg = room_id.clone();
+
+        let _ = evt_tx.try_send(RoomEvent::ConnectionStatus(RoomConnectionStatus::Joined {
+            active_endpoints: open_sinks.len(),
+            total_endpoints,
+        }));
 
         tokio::spawn(async move {
             let mut engine = engine;
@@ -626,8 +826,41 @@ impl Room {
             let mut ping = tokio::time::interval(Duration::from_secs(20));
             let mut active_rtc_peers: HashSet<String> = HashSet::new();
             let mut endpoint_rosters: HashMap<usize, Vec<String>> = HashMap::new();
-            let mut pending = pending_initial;
+            let mut pending_initial_eps = pending_initial_eps;
             let mut last_rev_gen = initial_rev_gen;
+            let mut reconnect_tasks: HashMap<usize, tokio::task::JoinHandle<()>> = HashMap::new();
+            let mut reconnect_attempts: HashMap<usize, u32> = HashMap::new();
+            let mut fatal_endpoints: HashSet<usize> = HashSet::new();
+            let mut connecting_endpoints: HashSet<usize> = HashSet::new();
+            // Mark any initial endpoints that are still settling as connecting.
+            for &idx in &pending_initial_eps {
+                if !open_sinks.contains_key(&idx) && endpoint_tasks.contains_key(&idx) {
+                    connecting_endpoints.insert(idx);
+                }
+            }
+            if auto_reconnect {
+                for idx in failed_initial {
+                    if !open_sinks.contains_key(&idx) && !fatal_endpoints.contains(&idx) {
+                        schedule_reconnect(
+                            idx,
+                            auto_reconnect,
+                            max_reconnect_delay,
+                            &fatal_endpoints,
+                            &open_sinks,
+                            &connecting_endpoints,
+                            &mut reconnect_tasks,
+                            &mut reconnect_attempts,
+                            &endpoints_bg,
+                            &mut socket_gens,
+                            &next_gen,
+                            &room_id_bg,
+                            &self_pid_bg,
+                            &ws_in_tx_bg,
+                            &evt_tx,
+                        );
+                    }
+                }
+            }
 
             async fn emit_evt(
                 evt_tx: &mpsc::Sender<RoomEvent>,
@@ -657,20 +890,175 @@ impl Room {
             }
 
             fn send_ws_signal(
-                open_sinks: &HashMap<usize, mpsc::Sender<WsOut>>,
+                open_sinks: &HashMap<usize, (u64, mpsc::Sender<WsOut>)>,
                 _endpoint_rosters: &HashMap<usize, Vec<String>>,
                 _to: &str,
                 frame_text: String,
             ) {
-                for tx in open_sinks.values() {
+                for (_, tx) in open_sinks.values() {
                     let _ = tx.try_send(WsOut::Text(frame_text.clone()));
                 }
+            }
+
+            async fn refresh_peer_transport(
+                peer_id: &str,
+                engine: &RoomEngine,
+                peer_transports_bg: &Arc<Mutex<HashMap<String, PeerTransport>>>,
+                evt_tx: &mpsc::Sender<RoomEvent>,
+                close_bg: &Arc<Notify>,
+                closing_bg: &Arc<AtomicBool>,
+            ) -> bool {
+                let next = engine.peer_transport(peer_id).and_then(PeerTransport::from_core);
+                let changed = {
+                    let mut map = peer_transports_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    match next {
+                        Some(t) if map.get(peer_id) != Some(&t) => {
+                            map.insert(peer_id.to_string(), t);
+                            Some(t)
+                        }
+                        None => {
+                            map.remove(peer_id);
+                            None
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(t) = changed {
+                    return emit_evt(
+                        evt_tx,
+                        close_bg,
+                        closing_bg,
+                        RoomEvent::PeerTransportChanged {
+                            peer_id: peer_id.to_string(),
+                            transport: t,
+                        },
+                    )
+                    .await;
+                }
+                true
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn schedule_reconnect(
+                idx: usize,
+                auto_reconnect: bool,
+                max_reconnect_delay: Duration,
+                fatal_endpoints: &HashSet<usize>,
+                open_sinks: &HashMap<usize, (u64, mpsc::Sender<WsOut>)>,
+                connecting_endpoints: &HashSet<usize>,
+                reconnect_tasks: &mut HashMap<usize, tokio::task::JoinHandle<()>>,
+                reconnect_attempts: &mut HashMap<usize, u32>,
+                endpoints_bg: &[RoomEndpoint],
+                socket_gens: &mut HashMap<usize, u64>,
+                next_gen: &Arc<AtomicU64>,
+                room_id_bg: &str,
+                self_pid_bg: &str,
+                ws_in_tx_bg: &mpsc::Sender<WsIn>,
+                evt_tx: &mpsc::Sender<RoomEvent>,
+            ) {
+                if !auto_reconnect
+                    || fatal_endpoints.contains(&idx)
+                    || open_sinks.contains_key(&idx)
+                    || connecting_endpoints.contains(&idx)
+                    || reconnect_tasks.contains_key(&idx)
+                {
+                    return;
+                }
+                let Some(ep) = endpoints_bg.get(idx).cloned() else {
+                    return;
+                };
+                let attempt = reconnect_attempts.get(&idx).copied().unwrap_or(0).saturating_add(1);
+                reconnect_attempts.insert(idx, attempt);
+                if open_sinks.is_empty() {
+                    let _ = evt_tx.try_send(RoomEvent::ConnectionStatus(
+                        RoomConnectionStatus::Reconnecting { attempt },
+                    ));
+                }
+                let exp = 0.5_f64 * 2_f64.powi((attempt.saturating_sub(1)).min(10) as i32);
+                let base_s = exp.min(max_reconnect_delay.as_secs_f64());
+                let jitter_byte = {
+                    let mut b = [0u8; 1];
+                    use ap2p_core::EntropySource;
+                    OsRng.fill_bytes(&mut b);
+                    b[0] as f64 / 255.0
+                };
+                let delay = Duration::from_secs_f64((base_s * (0.75 + 0.5 * jitter_byte)).max(0.1));
+                let gen = next_gen.fetch_add(1, Ordering::Relaxed);
+                socket_gens.insert(idx, gen);
+                let rid = room_id_bg.to_string();
+                let pid = self_pid_bg.to_string();
+                let tx = ws_in_tx_bg.clone();
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let ws = match ws_connect(
+                        &ep.ws_url,
+                        ep.host_header.as_deref(),
+                        ep.origin_header.as_deref(),
+                        ep.proxy.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(w) => w,
+                        Err(err) => {
+                            let _ = tx.send(WsIn::Failed { idx, gen, err }).await;
+                            return;
+                        }
+                    };
+                    let (mut ws_sink, mut ws_stream) = ws.split();
+                    let join_frame = json!({ "t": "join", "room": rid, "peer": pid });
+                    if let Err(e) = ws_sink.send(Message::Text(join_frame.to_string())).await {
+                        let _ = tx
+                            .send(WsIn::Failed {
+                                idx,
+                                gen,
+                                err: io::Error::other(format!("ws join send failed: {e}")),
+                            })
+                            .await;
+                        return;
+                    }
+                    let (out_tx, mut out_rx) = mpsc::channel::<WsOut>(4096);
+                    if tx.send(WsIn::Opened { idx, gen, tx: out_tx }).await.is_err() {
+                        let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
+                        let _ = ws_sink.close().await;
+                        return;
+                    }
+                    let writer = tokio::spawn(async move {
+                        while let Some(msg) = out_rx.recv().await {
+                            match msg {
+                                WsOut::Text(text) => {
+                                    if ws_sink.send(Message::Text(text)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                WsOut::Close => {
+                                    let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
+                                    let _ = ws_sink.close().await;
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    while let Some(item) = ws_stream.next().await {
+                        match item {
+                            Ok(Message::Text(text)) => {
+                                if tx.send(WsIn::Text { idx, gen, text }).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Message::Close(_)) | Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                    writer.abort();
+                    let _ = tx.send(WsIn::Closed { idx, gen }).await;
+                });
+                reconnect_tasks.insert(idx, handle);
             }
 
             #[allow(clippy::too_many_arguments)]
             async fn dispatch(
                 cmds: Vec<RoomCommand>,
-                open_sinks: &HashMap<usize, mpsc::Sender<WsOut>>,
+                open_sinks: &HashMap<usize, (u64, mpsc::Sender<WsOut>)>,
                 endpoint_rosters: &HashMap<usize, Vec<String>>,
                 rtc: &Option<Arc<dyn RtcBackend>>,
                 rtc_tx: &mpsc::UnboundedSender<RtcEvent>,
@@ -679,6 +1067,9 @@ impl Room {
                 closing_bg: &Arc<AtomicBool>,
                 verified_bg: &Arc<Mutex<Vec<String>>>,
                 delegations_bg: &Arc<Mutex<HashMap<String, PeerDelegationInfo>>>,
+                peer_keys_bg: &Arc<Mutex<HashMap<String, PeerPublicKeys>>>,
+                peer_fps_bg: &Arc<Mutex<HashMap<String, Fingerprint>>>,
+                peer_transports_bg: &Arc<Mutex<HashMap<String, PeerTransport>>>,
                 self_del_revoked_bg: &Arc<AtomicBool>,
                 revocations: &Option<Arc<Mutex<RevocationStore>>>,
                 _last_rev_gen: &mut u64,
@@ -780,12 +1171,26 @@ impl Room {
                                     let _ = engine.export_revocations_into(&mut g);
                                 }
                             }
+                            if let Some(ref fp) = identity {
+                                peer_fps_bg
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(peer_id.clone(), fp.clone());
+                            }
+                            let public_keys = engine.peer_public_keys(&peer_id).cloned();
+                            if let Some(ref pk) = public_keys {
+                                peer_keys_bg
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(peer_id.clone(), pk.clone());
+                            }
                             if let Some(ref d) = delegation {
                                 delegations_bg
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .insert(peer_id.clone(), d.clone());
                             }
+                            let pid_for_t = peer_id.clone();
                             if !emit_evt(
                                 evt_tx,
                                 close_bg,
@@ -793,8 +1198,21 @@ impl Room {
                                 RoomEvent::PeerVerified {
                                     peer_id,
                                     identity,
+                                    public_keys,
                                     delegation,
                                 },
+                            )
+                            .await
+                            {
+                                return false;
+                            }
+                            if !refresh_peer_transport(
+                                &pid_for_t,
+                                engine,
+                                peer_transports_bg,
+                                evt_tx,
+                                close_bg,
+                                closing_bg,
                             )
                             .await
                             {
@@ -834,6 +1252,18 @@ impl Room {
                         }
                         RoomCommand::EmitPeerLeft { peer_id } => {
                             delegations_bg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&peer_id);
+                            peer_keys_bg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&peer_id);
+                            peer_fps_bg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&peer_id);
+                            peer_transports_bg
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&peer_id);
@@ -888,6 +1318,7 @@ impl Room {
                             peer_id,
                             allow_direct,
                         } => {
+                            let pid_t = peer_id.clone();
                             if !emit_evt(
                                 evt_tx,
                                 close_bg,
@@ -896,6 +1327,18 @@ impl Room {
                                     peer_id,
                                     allow_direct,
                                 },
+                            )
+                            .await
+                            {
+                                return false;
+                            }
+                            if !refresh_peer_transport(
+                                &pid_t,
+                                engine,
+                                peer_transports_bg,
+                                evt_tx,
+                                close_bg,
+                                closing_bg,
                             )
                             .await
                             {
@@ -944,9 +1387,9 @@ impl Room {
             #[allow(clippy::too_many_arguments)]
             async fn handle_ws_in(
                 ev: WsIn,
-                open_sinks: &mut HashMap<usize, mpsc::Sender<WsOut>>,
+                open_sinks: &mut HashMap<usize, (u64, mpsc::Sender<WsOut>)>,
                 endpoint_rosters: &mut HashMap<usize, Vec<String>>,
-                pending: &mut usize,
+                pending_initial_eps: &mut HashSet<usize>,
                 self_pid: &str,
                 engine: &mut RoomEngine,
                 rng: &mut OsRng,
@@ -957,6 +1400,9 @@ impl Room {
                 closing_bg: &Arc<AtomicBool>,
                 verified_bg: &Arc<Mutex<Vec<String>>>,
                 delegations_bg: &Arc<Mutex<HashMap<String, PeerDelegationInfo>>>,
+                peer_keys_bg: &Arc<Mutex<HashMap<String, PeerPublicKeys>>>,
+                peer_fps_bg: &Arc<Mutex<HashMap<String, Fingerprint>>>,
+                peer_transports_bg: &Arc<Mutex<HashMap<String, PeerTransport>>>,
                 self_del_revoked_bg: &Arc<AtomicBool>,
                 revocations: &Option<Arc<Mutex<RevocationStore>>>,
                 last_rev_gen: &mut u64,
@@ -964,24 +1410,100 @@ impl Room {
                 active_rtc_peers: &mut HashSet<String>,
                 allows_direct: &Option<AllowsDirectFn>,
                 ws_closed_emitted: &mut bool,
+                auto_reconnect: bool,
+                max_reconnect_delay: Duration,
+                total_endpoints: usize,
+                endpoints_bg: &[RoomEndpoint],
+                socket_gens: &mut HashMap<usize, u64>,
+                socket_opened_at: &mut HashMap<usize, Instant>,
+                next_gen: &Arc<AtomicU64>,
+                room_id_bg: &str,
+                ws_in_tx_bg: &mpsc::Sender<WsIn>,
+                reconnect_tasks: &mut HashMap<usize, tokio::task::JoinHandle<()>>,
+                reconnect_attempts: &mut HashMap<usize, u32>,
+                fatal_endpoints: &mut HashSet<usize>,
+                connecting_endpoints: &mut HashSet<usize>,
             ) -> bool {
                 match ev {
-                    WsIn::Opened { idx, tx } => {
-                        *pending = pending.saturating_sub(1);
-                        open_sinks.insert(idx, tx);
+                    WsIn::Opened { idx, gen, tx } => {
+                        pending_initial_eps.remove(&idx);
+                        if socket_gens.get(&idx).copied() != Some(gen) {
+                            let _ = tx.try_send(WsOut::Close);
+                            return true;
+                        }
+                        connecting_endpoints.remove(&idx);
+                        reconnect_tasks.remove(&idx);
+                        if fatal_endpoints.contains(&idx) || closing_bg.load(Ordering::Acquire) {
+                            let _ = tx.try_send(WsOut::Close);
+                            return true;
+                        }
+                        open_sinks.insert(idx, (gen, tx));
+                        socket_opened_at.insert(idx, Instant::now());
+                        *ws_closed_emitted = false;
+                        let _ = evt_tx.try_send(RoomEvent::ConnectionStatus(
+                            RoomConnectionStatus::Joined {
+                                active_endpoints: open_sinks.len(),
+                                total_endpoints,
+                            },
+                        ));
                     }
-                    WsIn::Failed { .. } => {
-                        *pending = pending.saturating_sub(1);
-                        if open_sinks.is_empty() && *pending == 0 {
+                    WsIn::Failed { idx, gen, .. } => {
+                        pending_initial_eps.remove(&idx);
+                        if socket_gens.get(&idx).copied() != Some(gen) {
+                            return true;
+                        }
+                        connecting_endpoints.remove(&idx);
+                        reconnect_tasks.remove(&idx);
+                        if auto_reconnect && !fatal_endpoints.contains(&idx) {
+                            schedule_reconnect(
+                                idx,
+                                auto_reconnect,
+                                max_reconnect_delay,
+                                fatal_endpoints,
+                                open_sinks,
+                                connecting_endpoints,
+                                reconnect_tasks,
+                                reconnect_attempts,
+                                endpoints_bg,
+                                socket_gens,
+                                next_gen,
+                                room_id_bg,
+                                self_pid,
+                                ws_in_tx_bg,
+                                evt_tx,
+                            );
+                        }
+                        if open_sinks.is_empty()
+                            && pending_initial_eps.is_empty()
+                            && reconnect_tasks.is_empty()
+                            && connecting_endpoints.is_empty()
+                        {
                             if !*ws_closed_emitted {
                                 *ws_closed_emitted = true;
+                                let reason = if fatal_endpoints.is_empty() {
+                                    "ws_closed"
+                                } else {
+                                    "relay_rejected"
+                                };
+                                let _ = evt_tx.try_send(RoomEvent::ConnectionStatus(
+                                    RoomConnectionStatus::Closed {
+                                        reason: reason.to_string(),
+                                    },
+                                ));
                                 let _ = evt_tx.try_send(RoomEvent::WsClosed);
                             }
-                            return false;
+                            return true;
                         }
                     }
-                    WsIn::Closed { idx } => {
+                    WsIn::Closed { idx, gen } => {
+                        let matches_current = open_sinks
+                            .get(&idx)
+                            .is_some_and(|(cur_gen, _)| *cur_gen == gen);
+                        if !matches_current {
+                            return true;
+                        }
                         open_sinks.remove(&idx);
+                        socket_opened_at.remove(&idx);
                         if endpoint_rosters.remove(&idx).is_some() {
                             let peers = union_rosters(endpoint_rosters, self_pid);
                             let cmds = engine.handle_input(
@@ -1000,6 +1522,9 @@ impl Room {
                                 closing_bg,
                                 verified_bg,
                                 delegations_bg,
+                                peer_keys_bg,
+                                peer_fps_bg,
+                                peer_transports_bg,
                                 self_del_revoked_bg,
                                 revocations,
                                 last_rev_gen,
@@ -1012,20 +1537,90 @@ impl Room {
                                 return false;
                             }
                         }
-                        if open_sinks.is_empty() && *pending == 0 {
+                        if auto_reconnect && !fatal_endpoints.contains(&idx) {
+                            schedule_reconnect(
+                                idx,
+                                auto_reconnect,
+                                max_reconnect_delay,
+                                fatal_endpoints,
+                                open_sinks,
+                                connecting_endpoints,
+                                reconnect_tasks,
+                                reconnect_attempts,
+                                endpoints_bg,
+                                socket_gens,
+                                next_gen,
+                                room_id_bg,
+                                self_pid,
+                                ws_in_tx_bg,
+                                evt_tx,
+                            );
+                        } else if open_sinks.is_empty()
+                            && pending_initial_eps.is_empty()
+                            && reconnect_tasks.is_empty()
+                            && connecting_endpoints.is_empty()
+                        {
                             if !*ws_closed_emitted {
                                 *ws_closed_emitted = true;
+                                let reason = if fatal_endpoints.is_empty() {
+                                    "ws_closed"
+                                } else {
+                                    "relay_rejected"
+                                };
+                                let _ = evt_tx.try_send(RoomEvent::ConnectionStatus(
+                                    RoomConnectionStatus::Closed {
+                                        reason: reason.to_string(),
+                                    },
+                                ));
                                 let _ = evt_tx.try_send(RoomEvent::WsClosed);
                             }
-                            return false;
+                            return true;
                         }
                     }
-                    WsIn::Text { idx, text } => {
+                    WsIn::Text { idx, gen, text } => {
+                        if open_sinks.get(&idx).map(|(cur_gen, _)| *cur_gen) != Some(gen) {
+                            return true;
+                        }
                         let Ok(val) = serde_json::from_str::<Value>(&text) else {
                             return true;
                         };
                         match val.get("t").and_then(Value::as_str) {
+                            Some("error") => {
+                                let code = val
+                                    .get("code")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown")
+                                    .to_string();
+                                let message = val
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .map(String::from);
+                                if is_fatal_relay_error(&code) {
+                                    fatal_endpoints.insert(idx);
+                                    if let Some(t) = reconnect_tasks.remove(&idx) {
+                                        t.abort();
+                                    }
+                                } else {
+                                    let entry = reconnect_attempts.entry(idx).or_insert(0);
+                                    *entry = (*entry).saturating_add(1).max(1);
+                                }
+                                if !emit_evt(
+                                    evt_tx,
+                                    close_bg,
+                                    closing_bg,
+                                    RoomEvent::RelayError {
+                                        code,
+                                        message,
+                                        endpoint_index: idx,
+                                    },
+                                )
+                                .await
+                                {
+                                    return false;
+                                }
+                            }
                             Some("peers") => {
+                                reconnect_attempts.insert(idx, 0);
                                 let list: Vec<String> = val
                                     .get("peers")
                                     .and_then(Value::as_array)
@@ -1056,6 +1651,9 @@ impl Room {
                                     closing_bg,
                                     verified_bg,
                                     delegations_bg,
+                                    peer_keys_bg,
+                                    peer_fps_bg,
+                                    peer_transports_bg,
                                     self_del_revoked_bg,
                                     revocations,
                                     last_rev_gen,
@@ -1094,6 +1692,9 @@ impl Room {
                                             closing_bg,
                                             verified_bg,
                                             delegations_bg,
+                                            peer_keys_bg,
+                                            peer_fps_bg,
+                                            peer_transports_bg,
                                             self_del_revoked_bg,
                                             revocations,
                                             last_rev_gen,
@@ -1130,6 +1731,9 @@ impl Room {
                                         closing_bg,
                                         verified_bg,
                                         delegations_bg,
+                                        peer_keys_bg,
+                                        peer_fps_bg,
+                                        peer_transports_bg,
                                         self_del_revoked_bg,
                                         revocations,
                                         last_rev_gen,
@@ -1186,6 +1790,9 @@ impl Room {
                                         closing_bg,
                                         verified_bg,
                                         delegations_bg,
+                                        peer_keys_bg,
+                                        peer_fps_bg,
+                                        peer_transports_bg,
                                         self_del_revoked_bg,
                                         revocations,
                                         last_rev_gen,
@@ -1217,6 +1824,9 @@ impl Room {
                                             closing_bg,
                                             verified_bg,
                                             delegations_bg,
+                                            peer_keys_bg,
+                                            peer_fps_bg,
+                                            peer_transports_bg,
                                             self_del_revoked_bg,
                                             revocations,
                                             last_rev_gen,
@@ -1246,7 +1856,7 @@ impl Room {
                     ev,
                     &mut open_sinks,
                     &mut endpoint_rosters,
-                    &mut pending,
+                    &mut pending_initial_eps,
                     &self_pid_bg,
                     &mut engine,
                     &mut rng,
@@ -1257,6 +1867,9 @@ impl Room {
                     &closing_bg,
                     &verified_bg,
                     &delegations_bg,
+                    &peer_keys_bg,
+                    &peer_fps_bg,
+                    &peer_transports_bg,
                     &self_del_revoked_bg,
                     &revocations,
                     &mut last_rev_gen,
@@ -1264,6 +1877,19 @@ impl Room {
                     &mut active_rtc_peers,
                     &allows_direct,
                     &mut ws_closed_emitted,
+                    auto_reconnect,
+                    max_reconnect_delay,
+                    total_endpoints,
+                    &endpoints_bg,
+                    &mut socket_gens,
+                    &mut socket_opened_at,
+                    &next_gen,
+                    &room_id_bg,
+                    &ws_in_tx_bg,
+                    &mut reconnect_tasks,
+                    &mut reconnect_attempts,
+                    &mut fatal_endpoints,
+                    &mut connecting_endpoints,
                 )
                 .await
                 {
@@ -1275,6 +1901,10 @@ impl Room {
             while running {
                 tokio::select! {
                     Some(rtc_ev) = rtc_rx.recv() => {
+                        let dc_pid = match &rtc_ev {
+                            RtcEvent::DcOpen { peer_id } | RtcEvent::DcClosed { peer_id } => Some(peer_id.clone()),
+                            _ => None,
+                        };
                         let input = match rtc_ev {
                             RtcEvent::LocalOffer { peer_id, sdp } => RoomInput::LocalOffer { peer_id, sdp },
                             RtcEvent::LocalAnswer { peer_id, sdp } => RoomInput::LocalAnswer { peer_id, sdp },
@@ -1287,11 +1917,16 @@ impl Room {
                             RtcEvent::DcBinary { peer_id, data } => RoomInput::DcBinary { from: peer_id, data },
                         };
                         let cmds = engine.handle_input(now_ms(), &mut rng, input);
-                        if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
-                            for tx in open_sinks.values() {
+                        if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                            for (_, tx) in open_sinks.values() {
                                 let _ = tx.try_send(WsOut::Close);
                             }
                             break;
+                        }
+                        if let Some(pid) = dc_pid {
+                            if !refresh_peer_transport(&pid, &engine, &peer_transports_bg, &evt_tx, &close_bg, &closing_bg).await {
+                                break;
+                            }
                         }
                     }
                     ws_ev = ws_in_rx.recv() => {
@@ -1301,7 +1936,7 @@ impl Room {
                                     ev,
                                     &mut open_sinks,
                                     &mut endpoint_rosters,
-                                    &mut pending,
+                                    &mut pending_initial_eps,
                                     &self_pid_bg,
                                     &mut engine,
                                     &mut rng,
@@ -1312,6 +1947,9 @@ impl Room {
                                     &closing_bg,
                                     &verified_bg,
                                     &delegations_bg,
+                                    &peer_keys_bg,
+                                    &peer_fps_bg,
+                                    &peer_transports_bg,
                                     &self_del_revoked_bg,
                                     &revocations,
                                     &mut last_rev_gen,
@@ -1319,6 +1957,19 @@ impl Room {
                                     &mut active_rtc_peers,
                                     &allows_direct,
                                     &mut ws_closed_emitted,
+                                    auto_reconnect,
+                                    max_reconnect_delay,
+                                    total_endpoints,
+                                    &endpoints_bg,
+                                    &mut socket_gens,
+                                    &mut socket_opened_at,
+                                    &next_gen,
+                                    &room_id_bg,
+                                    &ws_in_tx_bg,
+                                    &mut reconnect_tasks,
+                                    &mut reconnect_attempts,
+                                    &mut fatal_endpoints,
+                                    &mut connecting_endpoints,
                                 ).await {
                                     break;
                                 }
@@ -1335,26 +1986,123 @@ impl Room {
                         match ctrl_opt {
                             Some(CtrlMsg::SendJson(payload)) => {
                                 let cmds = engine.handle_input(now_ms(), &mut rng, RoomInput::SendJson { payload });
-                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                     break;
                                 }
                             }
                             Some(CtrlMsg::SendBinary(data)) => {
                                 let cmds = engine.handle_input(now_ms(), &mut rng, RoomInput::SendBinary { data });
-                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                     break;
                                 }
                             }
+                            Some(CtrlMsg::SendJsonTo { to, payload, tx }) => {
+                                match engine.send_json_to(now_ms(), &mut rng, &to, payload) {
+                                    Ok(cmds) => {
+                                        let _ = tx.send(Ok(()));
+                                        if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let pending_cmds = engine.drain_pending_commands();
+                                        let err = match e {
+                                            CoreError::PeerNotVerified => RoomError::PeerNotFound(to),
+                                            CoreError::InvalidInput(m) if m.contains("delegated") => RoomError::Custody(m.to_string()),
+                                            other => RoomError::InvalidArgument(other.to_string()),
+                                        };
+                                        let _ = tx.send(Err(err));
+                                        if !pending_cmds.is_empty()
+                                            && !dispatch(pending_cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(CtrlMsg::SendBinaryTo { to, data, tx }) => {
+                                match engine.send_binary_to(now_ms(), &mut rng, &to, &data) {
+                                    Ok(cmds) => {
+                                        let _ = tx.send(Ok(()));
+                                        if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let pending_cmds = engine.drain_pending_commands();
+                                        let err = match e {
+                                            CoreError::PeerNotVerified => RoomError::PeerNotFound(to),
+                                            CoreError::InvalidInput(m) if m.contains("delegated") => RoomError::Custody(m.to_string()),
+                                            other => RoomError::InvalidArgument(other.to_string()),
+                                        };
+                                        let _ = tx.send(Err(err));
+                                        if !pending_cmds.is_empty()
+                                            && !dispatch(pending_cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(CtrlMsg::Wake(done)) => {
+                                let was_fatal: HashSet<usize> = fatal_endpoints.drain().collect();
+                                let mut had_fatal_roster = false;
+                                for idx in &was_fatal {
+                                    if let Some((_, sink)) = open_sinks.remove(idx) {
+                                        let _ = sink.try_send(WsOut::Close);
+                                    }
+                                    socket_opened_at.remove(idx);
+                                    if endpoint_rosters.remove(idx).is_some() {
+                                        had_fatal_roster = true;
+                                    }
+                                }
+                                if had_fatal_roster {
+                                    let peers = union_rosters(&endpoint_rosters, &self_pid_bg);
+                                    let cmds = engine.handle_input(now_ms(), &mut rng, RoomInput::RosterUpdate { peers });
+                                    if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                        let _ = done.send(());
+                                        break;
+                                    }
+                                }
+                                for (&idx, (_, sink)) in &open_sinks {
+                                    if socket_opened_at.get(&idx).is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+                                        reconnect_attempts.insert(idx, 0);
+                                    }
+                                    let _ = sink.try_send(WsOut::Text(r#"{"t":"ping"}"#.to_string()));
+                                }
+                                for idx in 0..total_endpoints {
+                                    if !open_sinks.contains_key(&idx) {
+                                        if let Some(t) = reconnect_tasks.remove(&idx) {
+                                            t.abort();
+                                        }
+                                        if let Some(t) = endpoint_tasks.remove(&idx) {
+                                            t.abort();
+                                        }
+                                        pending_initial_eps.remove(&idx);
+                                        connecting_endpoints.remove(&idx);
+                                        reconnect_attempts.insert(idx, 0);
+                                        let Some(ep) = endpoints_bg.get(idx).cloned() else { continue; };
+                                        let gen = next_gen.fetch_add(1, Ordering::Relaxed);
+                                        socket_gens.insert(idx, gen);
+                                        connecting_endpoints.insert(idx);
+                                        endpoint_tasks.insert(
+                                            idx,
+                                            spawn_endpoint(idx, gen, ep, room_id_bg.clone(), self_pid_bg.clone(), ws_in_tx_bg.clone()),
+                                        );
+                                    }
+                                }
+                                let _ = done.send(());
+                            }
                             Some(CtrlMsg::SendRevocation(tombstone)) => {
                                 if let Ok(cmds) = engine.send_revocation(now_ms(), &mut rng, tombstone) {
-                                    if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                    if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                         break;
                                     }
                                 }
                             }
                             Some(CtrlMsg::IngestRevocation(tombstone)) => {
                                 if let Ok(cmds) = engine.ingest_revocation(now_ms(), &mut rng, tombstone) {
-                                    if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                    if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                         break;
                                     }
                                 }
@@ -1368,27 +2116,26 @@ impl Room {
                             }
                             Some(CtrlMsg::SetDirectTrust { peer_id, trusted }) => {
                                 let cmds = engine.handle_input(now_ms(), &mut rng, RoomInput::SetPeerDirectTrust { peer_id, trusted });
-                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                     break;
                                 }
                             }
                             Some(CtrlMsg::SetHasTurnServers(available)) => {
                                 let cmds = engine.handle_input(now_ms(), &mut rng, RoomInput::SetHasTurnServers { available });
-                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                     break;
                                 }
                             }
                             Some(CtrlMsg::EnableMedia { enabled, tx }) => {
                                 let cmds = engine.enable_media(now_ms(), &mut rng, enabled);
-                                let ok = dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await;
                                 let _ = tx.send(());
-                                if !ok {
+                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                     break;
                                 }
                             }
                             Some(CtrlMsg::SendMediaSignal { to, payload }) => {
                                 let cmds = engine.send_media_signal(now_ms(), &to, &payload);
-                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                     break;
                                 }
                             }
@@ -1397,9 +2144,8 @@ impl Room {
                             }
                             Some(CtrlMsg::RotateMediaEpoch(tx)) => {
                                 let cmds = engine.rotate_media_epoch(now_ms(), &mut rng);
-                                let ok = dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await;
                                 let _ = tx.send(());
-                                if !ok {
+                                if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                     break;
                                 }
                             }
@@ -1419,14 +2165,14 @@ impl Room {
                                 let _ = tx.send(engine.media_safety_number(now_ms()));
                             }
                             Some(CtrlMsg::Close(done)) => {
-                                for tx in open_sinks.values() {
+                                for (_, tx) in open_sinks.values() {
                                     let _ = tx.try_send(WsOut::Close);
                                 }
                                 close_done = Some(done);
                                 break;
                             }
                             None => {
-                                for tx in open_sinks.values() {
+                                for (_, tx) in open_sinks.values() {
                                     let _ = tx.try_send(WsOut::Close);
                                 }
                                 break;
@@ -1451,25 +2197,31 @@ impl Room {
                                 }
                             };
                             if let Some(scmds) = synced {
-                                if !dispatch(scmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                                if !dispatch(scmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                                     break;
                                 }
                             }
                         }
                         let cmds = engine.handle_input(now_ms(), &mut rng, RoomInput::TimerTick);
-                        if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
+                        if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                             break;
                         }
                     }
                     _ = ping.tick() => {
-                        for tx in open_sinks.values() {
+                        for (&idx, (_, tx)) in &open_sinks {
+                            if socket_opened_at.get(&idx).is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+                                reconnect_attempts.insert(idx, 0);
+                            }
                             let _ = tx.try_send(WsOut::Text(r#"{"t":"ping"}"#.to_string()));
                         }
                     }
                 }
             }
 
-            for t in endpoint_tasks {
+            for (_, t) in endpoint_tasks {
+                t.abort();
+            }
+            for (_, t) in reconnect_tasks {
                 t.abort();
             }
 
@@ -1499,6 +2251,9 @@ impl Room {
                 closing,
                 verified,
                 delegations,
+                peer_keys,
+                peer_fps,
+                peer_transports,
                 cfg: cfg_for_room,
                 self_root,
                 self_cert_expires_at,
@@ -1603,6 +2358,100 @@ impl Room {
         }
         self.ctrl_tx
             .send(CtrlMsg::PinRoot(hex))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "room closed"))
+    }
+
+    /// Sends a JSON payload exclusively to one verified peer using a dedicated pairwise `dskey`.
+    pub async fn send_json_to(&self, to: impl Into<String>, payload: Value) -> Result<(), RoomError> {
+        let to = to.into();
+        if !self.self_delegation_usable() {
+            let (tx, rx) = oneshot::channel();
+            let _ = self.ctrl_tx.send(CtrlMsg::SendJsonTo { to, payload, tx });
+            let _ = rx.await;
+            return Err(RoomError::Custody("local delegated identity expired or revoked".to_string()));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(CtrlMsg::SendJsonTo { to, payload, tx })
+            .map_err(|_| RoomError::Transport("room closed".to_string()))?;
+        rx.await
+            .map_err(|_| RoomError::Transport("room closed".to_string()))?
+    }
+
+    /// Sends raw binary bytes exclusively to one verified peer using a dedicated pairwise `dskey`.
+    pub async fn send_binary_to(&self, to: impl Into<String>, data: Vec<u8>) -> Result<(), RoomError> {
+        let to = to.into();
+        if !self.self_delegation_usable() {
+            let (tx, rx) = oneshot::channel();
+            let _ = self.ctrl_tx.send(CtrlMsg::SendBinaryTo { to, data, tx });
+            let _ = rx.await;
+            return Err(RoomError::Custody("local delegated identity expired or revoked".to_string()));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(CtrlMsg::SendBinaryTo { to, data, tx })
+            .map_err(|_| RoomError::Transport("room closed".to_string()))?;
+        rx.await
+            .map_err(|_| RoomError::Transport("room closed".to_string()))?
+    }
+
+    /// Starts a live resumable Merkle-verified `AP2F` blob transfer to one verified peer.
+    pub async fn send_blob(
+        &self,
+        to: impl Into<String>,
+        plaintext: &[u8],
+        chunk_size: Option<u32>,
+    ) -> Result<BlobSender, RoomError> {
+        let to = to.into();
+        let sender = BlobSender::new(&to, plaintext, chunk_size)
+            .map_err(|e| RoomError::InvalidArgument(e.to_string()))?;
+        let offer = sender
+            .offer_frame()
+            .map_err(|e| RoomError::InvalidArgument(e.to_string()))?;
+        self.send_binary_to(to, offer).await?;
+        Ok(sender)
+    }
+
+    pub fn peer_public_keys(&self, peer_id: &str) -> Option<PeerPublicKeys> {
+        self.peer_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer_id)
+            .cloned()
+    }
+
+    pub fn peer_identity(&self, peer_id: &str) -> Option<PeerIdentityInfo> {
+        let fp = self
+            .peer_fps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer_id)
+            .cloned()?;
+        let pk = self.peer_public_keys(peer_id)?;
+        let del = self.peer_delegation(peer_id);
+        Some(PeerIdentityInfo {
+            fingerprint: fp,
+            public_keys: pk,
+            delegation: del,
+        })
+    }
+
+    pub fn peer_transport(&self, peer_id: &str) -> Option<PeerTransport> {
+        self.peer_transports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer_id)
+            .copied()
+    }
+
+    /// Clears fatal endpoint flags, pings live sockets, cancels reconnect backoff, and
+    /// immediately reconnects disconnected endpoints.
+    pub async fn wake(&self) -> io::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(CtrlMsg::Wake(tx))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "room closed"))?;
+        rx.await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "room closed"))
     }
 
