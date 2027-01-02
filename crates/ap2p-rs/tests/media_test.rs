@@ -138,6 +138,8 @@ async fn sframe_vectors_and_room_media_encryptor_decryptor() {
         pinned_roots: vec![],
         auto_reconnect: true,
         max_reconnect_delay: std::time::Duration::from_secs(30),
+        ping_timeout: std::time::Duration::from_secs(12),
+        wake_probe_timeout: std::time::Duration::from_millis(3_500),
     })
     .await
     .unwrap();
@@ -161,6 +163,8 @@ async fn sframe_vectors_and_room_media_encryptor_decryptor() {
         pinned_roots: vec![],
         auto_reconnect: true,
         max_reconnect_delay: std::time::Duration::from_secs(30),
+        ping_timeout: std::time::Duration::from_secs(12),
+        wake_probe_timeout: std::time::Duration::from_millis(3_500),
     })
     .await
     .unwrap();

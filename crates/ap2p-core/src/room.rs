@@ -16,7 +16,9 @@ use crate::config::{
 use crate::derivations::{
     derive_pubsub_topic, derive_room_id, derive_sig_key, is_valid_peer_id, RoomSecret,
 };
-use crate::envelope::{open_control, seal_control, JsonEnvelope, PREFIX_BINARY_DIRECT};
+use crate::envelope::{
+    open_control, seal_control, JsonEnvelope, PREFIX_BINARY_DC, PREFIX_BINARY_DIRECT,
+};
 use crate::error::CoreError;
 use crate::identity::{
     delegation_cert_hash, verify_delegation_cert, verify_dskey_identity_sig,
@@ -34,8 +36,9 @@ use crate::media::{
 use crate::pq::{EntropySource, ED25519_PUB_LEN, MLDSA65_PUB_LEN, XWING_PUB_LEN};
 use crate::replay::{ReplayWindow, Sealer};
 use crate::sender_key::{
-    unwrap_direct_skey, unwrap_skey, EphemeralRoomKem, InboundSenderKey, OutboundSenderKey,
-    SkeyMessage, MAX_BINARY_DC_PAYLOAD,
+    extract_binary_iv, extract_json_data_iv, unwrap_direct_skey, unwrap_skey, EphemeralRoomKem,
+    InboundSenderKey, OutboundSenderKey, SkeyMessage, MAX_BINARY_DC_PAYLOAD,
+    MAX_PRIOR_SKEY_RATCHETS,
 };
 
 const RESTART_LADDER_MS: [u64; 3] = [2_000, 5_000, 8_000];
@@ -131,8 +134,88 @@ struct OverflowRevocation {
 }
 
 enum PendingInboundData {
-    Json { env: JsonEnvelope, from_dc: bool },
-    Binary(Vec<u8>),
+    Json {
+        env: JsonEnvelope,
+        from_dc: bool,
+        raw_len: usize,
+        epoch: [u8; 4],
+        counter: u32,
+    },
+    Binary {
+        data: Vec<u8>,
+        epoch: [u8; 4],
+        counter: u32,
+    },
+}
+
+impl PendingInboundData {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Json { raw_len, .. } => *raw_len,
+            Self::Binary { data, .. } => data.len(),
+        }
+    }
+
+    fn epoch(&self) -> [u8; 4] {
+        match self {
+            Self::Json { epoch, .. } | Self::Binary { epoch, .. } => *epoch,
+        }
+    }
+
+    fn counter(&self) -> u32 {
+        match self {
+            Self::Json { counter, .. } | Self::Binary { counter, .. } => *counter,
+        }
+    }
+}
+
+#[inline(never)]
+fn push_pending_fifo(
+    queue: &mut VecDeque<PendingInboundData>,
+    used_bytes: &mut usize,
+    max_bytes: usize,
+    item: PendingInboundData,
+) -> bool {
+    let item_bytes = item.byte_len();
+    if item_bytes > max_bytes {
+        return false;
+    }
+    while queue.len() >= MAX_PENDING_INBOUND_FRAMES
+        || used_bytes.saturating_add(item_bytes) > max_bytes
+    {
+        if let Some(old) = queue.pop_front() {
+            *used_bytes = used_bytes.saturating_sub(old.byte_len());
+        } else {
+            return false;
+        }
+    }
+    *used_bytes = used_bytes.saturating_add(item_bytes);
+    queue.push_back(item);
+    true
+}
+
+fn peer_knows_skey_epoch(p: &PeerState, ep: &[u8; 4]) -> bool {
+    p.inbound_skey.as_ref().is_some_and(|k| k.knows_epoch(ep))
+        || p.retired_skey_epochs.contains(ep)
+}
+
+fn peer_knows_dskey_epoch(p: &PeerState, ep: &[u8; 4]) -> bool {
+    p.inbound_dskey.as_ref().is_some_and(|k| k.knows_epoch(ep))
+        || p.retired_dskey_epochs.contains(ep)
+}
+
+fn peer_awaits_skey_frame(p: &PeerState, ep: &[u8; 4], ctr: u32) -> bool {
+    !p.retired_skey_epochs.contains(ep)
+        && p.inbound_skey
+            .as_ref()
+            .is_none_or(|k| k.awaits_key_for_frame(ep, ctr))
+}
+
+fn peer_awaits_dskey_frame(p: &PeerState, ep: &[u8; 4], ctr: u32) -> bool {
+    !p.retired_dskey_epochs.contains(ep)
+        && p.inbound_dskey
+            .as_ref()
+            .is_none_or(|k| k.awaits_key_for_frame(ep, ctr))
 }
 
 /// Inputs fed into the sans-I/O `RoomEngine`.
@@ -356,6 +439,10 @@ struct PeerState {
     next_retry_at_ms: Option<u64>,
     last_restart_ask_ms: Option<u64>,
     last_fast_restart_ms: Option<u64>,
+    last_key_req_ms: Option<u64>,
+    last_key_req_epoch: Option<[u8; 4]>,
+    last_key_res_ms: Option<u64>,
+    last_key_res_skey_gen: u64,
 }
 
 enum QueuedOutbound {
@@ -405,6 +492,7 @@ pub struct RoomEngine {
     chaff_not_before_ms: u64,
     media_enabled: bool,
     media_key_exported: bool,
+    last_key_req_rotate_ms: Option<u64>,
 }
 
 impl fmt::Debug for RoomEngine {
@@ -503,6 +591,7 @@ impl RoomEngine {
             chaff_not_before_ms: 0,
             media_enabled: false,
             media_key_exported: false,
+            last_key_req_rotate_ms: None,
         })
     }
 
@@ -1060,6 +1149,36 @@ impl RoomEngine {
         Value::Object(obj).to_string()
     }
 
+    #[inline(never)]
+    fn push_keys_on_dc_open(
+        &mut self,
+        to: &str,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) {
+        if !self.self_delegation_usable(now_ms) {
+            self.clear_outbound_queues();
+            return;
+        }
+        let (push_skey, push_dskey) = match self.peers.get(to) {
+            Some(p) if p.verified && p.dc_open => (
+                p.skey_sent_epoch == Some(self.outbound_skey.epoch()),
+                p.outbound_dskey
+                    .as_ref()
+                    .is_some_and(|dsk| p.dskey_sent_epoch == Some(dsk.epoch())),
+            ),
+            _ => return,
+        };
+        if push_skey {
+            self.send_skey_to_inner(to, false, true, now_ms, rng, cmds);
+        }
+        if push_dskey {
+            let _ = self.send_current_dskey_inner(to, true, rng, cmds);
+        }
+    }
+
+    #[inline(never)]
     fn record_departed_floor(&mut self, id: String, peer: PeerState) {
         let prior_identity = peer.identity.or(peer.expected_identity);
         if !peer.verified
@@ -1071,29 +1190,14 @@ impl RoomEngine {
         {
             return;
         }
-        let (last_skey_gen, mut retired_skey_epochs) = match peer.inbound_skey {
-            Some(ref sk) => (sk.gen().max(peer.min_skey_gen), sk.retired_epochs().clone()),
+        let (last_skey_gen, retired_skey_epochs) = match peer.inbound_skey {
+            Some(ref sk) => (sk.gen().max(peer.min_skey_gen), sk.all_known_epochs()),
             None => (peer.min_skey_gen, peer.retired_skey_epochs),
         };
-        if let Some(ref sk) = peer.inbound_skey {
-            let ep = sk.epoch();
-            if !retired_skey_epochs.contains(&ep) {
-                retired_skey_epochs.push_back(ep);
-            }
-        }
-        let (last_dskey_gen, mut retired_dskey_epochs) = match peer.inbound_dskey {
-            Some(ref dsk) => (
-                dsk.gen().max(peer.min_dskey_gen),
-                dsk.retired_epochs().clone(),
-            ),
+        let (last_dskey_gen, retired_dskey_epochs) = match peer.inbound_dskey {
+            Some(ref dsk) => (dsk.gen().max(peer.min_dskey_gen), dsk.all_known_epochs()),
             None => (peer.min_dskey_gen, peer.retired_dskey_epochs),
         };
-        if let Some(ref dsk) = peer.inbound_dskey {
-            let ep = dsk.epoch();
-            if !retired_dskey_epochs.contains(&ep) {
-                retired_dskey_epochs.push_back(ep);
-            }
-        }
         if !self.departed_peers.contains_key(&id) {
             if self.departed_order.len() >= MAX_DEPARTED_PEERS {
                 if let Some(oldest) = self.departed_order.pop_front() {
@@ -1115,8 +1219,113 @@ impl RoomEngine {
         );
     }
 
-    fn send_skey_to(&mut self, to: &str, now_ms: u64, rng: &mut dyn EntropySource) -> Option<RoomCommand> {
-        self.send_skey_to_with_purge(to, false, now_ms, rng)
+    #[inline(never)]
+    fn seal_key_control_inner(
+        &mut self,
+        to: &str,
+        inner_json: &str,
+        dc_only: bool,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> bool {
+        let dc_open = self
+            .peers
+            .get(to)
+            .is_some_and(|p| p.verified && p.dc_open);
+        if dc_only && !dc_open {
+            return false;
+        }
+        let Ok(k_sig) = derive_sig_key(&self.secret, &self.cfg, &self.self_peer_id) else {
+            return false;
+        };
+        let Ok(env) = seal_control(
+            &self.cfg,
+            &self.room_id,
+            &self.self_peer_id,
+            to,
+            &k_sig,
+            &mut self.control_sealer,
+            inner_json,
+        ) else {
+            return false;
+        };
+        let wire = env.to_json_string();
+        if dc_only {
+            cmds.push(RoomCommand::SendDcText {
+                to: to.to_string(),
+                text: wire,
+            });
+            return true;
+        }
+        if dc_open {
+            cmds.push(RoomCommand::SendDcText {
+                to: to.to_string(),
+                text: wire.clone(),
+            });
+        }
+        cmds.push(RoomCommand::SendWsSignal {
+            to: to.to_string(),
+            payload: wire,
+        });
+        true
+    }
+
+    fn seal_key_control_to(
+        &mut self,
+        to: &str,
+        inner_json: &str,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> bool {
+        self.seal_key_control_inner(to, inner_json, false, cmds)
+    }
+
+    #[inline(never)]
+    fn maybe_send_key_req(
+        &mut self,
+        to: &str,
+        direct: Option<bool>,
+        epoch: [u8; 4],
+        now_ms: u64,
+        cmds: &mut Vec<RoomCommand>,
+    ) {
+        let allowed = {
+            let Some(p) = self.peers.get_mut(to) else {
+                return;
+            };
+            if !p.verified {
+                return;
+            }
+            let same_ep = p.last_key_req_epoch == Some(epoch);
+            let min_wait = if same_ep { 1_000 } else { 200 };
+            if p.last_key_req_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < min_wait)
+            {
+                return;
+            }
+            p.last_key_req_ms = Some(now_ms);
+            p.last_key_req_epoch = Some(epoch);
+            true
+        };
+        if !allowed {
+            return;
+        }
+        let mut msg = json!({
+            "kind": "key_req",
+            "epoch": STANDARD.encode(epoch),
+        });
+        if let Some(d) = direct {
+            msg["direct"] = json!(d);
+        }
+        self.seal_key_control_to(to, &msg.to_string(), cmds);
+    }
+
+    fn send_skey_to(
+        &mut self,
+        to: &str,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> bool {
+        self.send_skey_to_with_purge(to, false, now_ms, rng, cmds)
     }
 
     fn send_skey_to_with_purge(
@@ -1125,40 +1334,63 @@ impl RoomEngine {
         purge_prior: bool,
         now_ms: u64,
         rng: &mut dyn EntropySource,
-    ) -> Option<RoomCommand> {
-        if !self.self_delegation_usable(now_ms) {
-            self.clear_outbound_queues();
-            return None;
-        }
-        let rk = self.peers.get(to)?.rk?;
-        let mut msg = self
-            .outbound_skey
-            .wrap_for_peer(&self.cfg, &self.room_id, &self.self_peer_id, to, &rk, rng)
-            .ok()?;
-        msg.purge_prior = purge_prior;
-        if let Some(ref id) = self.identity {
-            let sig = id
-                .sign_skey(
-                    &self.cfg,
-                    &self.room_id,
-                    &self.self_peer_id,
-                    &self.outbound_skey.epoch(),
-                    self.outbound_skey.gen(),
-                    self.outbound_skey.counter(),
-                    self.outbound_skey.spk(),
-                    rng,
-                )
-                .ok()?;
-            msg.id_sig = Some(sig);
-        }
-        let json = serde_json::to_string(&msg).ok()?;
-        let cmd = self.seal_control_to(to, &json)?;
-        if let Some(p) = self.peers.get_mut(to) {
-            p.skey_sent_epoch = Some(self.outbound_skey.epoch());
-        }
-        Some(cmd)
+        cmds: &mut Vec<RoomCommand>,
+    ) -> bool {
+        self.send_skey_to_inner(to, purge_prior, false, now_ms, rng, cmds)
     }
 
+    #[inline(never)]
+    fn send_skey_to_inner(
+        &mut self,
+        to: &str,
+        purge_prior: bool,
+        dc_only: bool,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> bool {
+        if !self.self_delegation_usable(now_ms) {
+            self.clear_outbound_queues();
+            return false;
+        }
+        let Some(rk) = self.peers.get(to).and_then(|p| p.rk) else {
+            return false;
+        };
+        let Ok(mut msg) =
+            self.outbound_skey
+                .wrap_for_peer(&self.cfg, &self.room_id, &self.self_peer_id, to, &rk, rng)
+        else {
+            return false;
+        };
+        msg.purge_prior = purge_prior;
+        if let Some(ref id) = self.identity {
+            let Ok(sig) = id.sign_skey(
+                &self.cfg,
+                &self.room_id,
+                &self.self_peer_id,
+                &self.outbound_skey.epoch(),
+                self.outbound_skey.gen(),
+                self.outbound_skey.counter(),
+                self.outbound_skey.spk(),
+                rng,
+            ) else {
+                return false;
+            };
+            msg.id_sig = Some(sig);
+        }
+        let Ok(json) = serde_json::to_string(&msg) else {
+            return false;
+        };
+        if self.seal_key_control_inner(to, &json, dc_only, cmds) {
+            if let Some(p) = self.peers.get_mut(to) {
+                p.skey_sent_epoch = Some(self.outbound_skey.epoch());
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline(never)]
     fn ensure_dskey_for_peer(
         &mut self,
         to: &str,
@@ -1188,7 +1420,7 @@ impl RoomEngine {
         } else {
             None
         };
-        let (rk, epoch, gen, counter, spk, msg_no_sig) = {
+        {
             let p = self.peers.get_mut(to).ok_or(CoreError::PeerNotVerified)?;
             if let Some(g) = next_gen {
                 p.outbound_dskey = Some(OutboundSenderKey::generate_with_gen(g, now_ms, rng));
@@ -1198,6 +1430,21 @@ impl RoomEngine {
             if p.dskey_sent_epoch == Some(dsk.epoch()) {
                 return Ok(());
             }
+        }
+        self.send_current_dskey_inner(to, false, rng, cmds)
+    }
+
+    #[inline(never)]
+    fn send_current_dskey_inner(
+        &mut self,
+        to: &str,
+        dc_only: bool,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> Result<(), CoreError> {
+        let (epoch, gen, counter, spk, mut msg) = {
+            let p = self.peers.get(to).ok_or(CoreError::PeerNotVerified)?;
+            let dsk = p.outbound_dskey.as_ref().ok_or(CoreError::PeerNotVerified)?;
             let rk = p.rk.ok_or(CoreError::PeerNotVerified)?;
             let msg = dsk.wrap_direct_for_peer(
                 &self.cfg,
@@ -1207,10 +1454,8 @@ impl RoomEngine {
                 &rk,
                 rng,
             )?;
-            (rk, dsk.epoch(), dsk.gen(), dsk.counter(), *dsk.spk(), msg)
+            (dsk.epoch(), dsk.gen(), dsk.counter(), *dsk.spk(), msg)
         };
-        let _ = rk;
-        let mut msg = msg_no_sig;
         if let Some(ref id) = self.identity {
             let sig = id.sign_dskey(
                 &self.cfg,
@@ -1227,8 +1472,7 @@ impl RoomEngine {
         }
         let json = serde_json::to_string(&msg)
             .map_err(|_| CoreError::CryptoFailure("failed to serialize dskey"))?;
-        if let Some(cmd) = self.seal_control_to(to, &json) {
-            cmds.push(cmd);
+        if self.seal_key_control_inner(to, &json, dc_only, cmds) {
             if let Some(p) = self.peers.get_mut(to) {
                 p.dskey_sent_epoch = Some(epoch);
             }
@@ -1335,6 +1579,7 @@ impl RoomEngine {
         Ok(cmds)
     }
 
+    #[inline(never)]
     fn flush_direct_json(
         &mut self,
         to: &str,
@@ -1387,6 +1632,7 @@ impl RoomEngine {
         Ok(())
     }
 
+    #[inline(never)]
     fn flush_direct_binary(
         &mut self,
         to: &str,
@@ -1493,9 +1739,7 @@ impl RoomEngine {
             .map(|(id, _)| id.clone())
             .collect();
         for to in recipients {
-            if let Some(cmd) = self.send_skey_to_with_purge(&to, purge_prior, now_ms, rng) {
-                cmds.push(cmd);
-            }
+            self.send_skey_to_with_purge(&to, purge_prior, now_ms, rng, cmds);
         }
         if self.media_enabled && self.self_delegation_usable(now_ms) {
             cmds.push(RoomCommand::EmitMediaEpochChanged {
@@ -2564,6 +2808,538 @@ impl RoomEngine {
         }
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn drain_epoch_queue(
+        &mut self,
+        from: &str,
+        installed_epoch: [u8; 4],
+        is_direct: bool,
+        pending: VecDeque<PendingInboundData>,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) -> (VecDeque<PendingInboundData>, usize) {
+        let mut remaining = VecDeque::new();
+        let mut remaining_bytes = 0usize;
+        for item in pending {
+            let item_ep = item.epoch();
+            let item_ctr = item.counter();
+            if item_ep == installed_epoch {
+                match item {
+                    PendingInboundData::Json {
+                        env,
+                        from_dc,
+                        raw_len,
+                        epoch,
+                        counter,
+                    } => {
+                        let inner_opt = self.peers.get_mut(from).and_then(|p| {
+                            if is_direct {
+                                p.inbound_dskey.as_mut().and_then(|dsk| {
+                                    dsk.open_direct_json(
+                                        &self.cfg,
+                                        &self.room_id,
+                                        from,
+                                        &self.self_peer_id,
+                                        &env,
+                                    )
+                                })
+                            } else {
+                                p.inbound_skey.as_mut().and_then(|sk| {
+                                    sk.open_data_json(&self.cfg, &self.room_id, from, &env)
+                                })
+                            }
+                        });
+                        if let Some(inner) = inner_opt {
+                            self.handle_inner_data(
+                                from, &inner, from_dc, is_direct, now_ms, rng, cmds,
+                            );
+                        } else {
+                            let keep = self.peers.get(from).is_some_and(|p| {
+                                if is_direct {
+                                    peer_awaits_dskey_frame(p, &installed_epoch, item_ctr)
+                                } else {
+                                    peer_awaits_skey_frame(p, &installed_epoch, item_ctr)
+                                }
+                            });
+                            if keep {
+                                remaining_bytes = remaining_bytes.saturating_add(raw_len);
+                                remaining.push_back(PendingInboundData::Json {
+                                    env,
+                                    from_dc,
+                                    raw_len,
+                                    epoch,
+                                    counter,
+                                });
+                            }
+                        }
+                    }
+                    PendingInboundData::Binary {
+                        data,
+                        epoch,
+                        counter,
+                    } => {
+                        let plain_opt = self.peers.get_mut(from).and_then(|p| {
+                            if is_direct {
+                                p.inbound_dskey.as_mut().and_then(|dsk| {
+                                    dsk.open_direct_binary(
+                                        &self.cfg,
+                                        &self.room_id,
+                                        from,
+                                        &self.self_peer_id,
+                                        &data,
+                                    )
+                                })
+                            } else {
+                                p.inbound_skey.as_mut().and_then(|sk| {
+                                    sk.open_data_binary(&self.cfg, &self.room_id, from, &data)
+                                })
+                            }
+                        });
+                        if let Some(plain) = plain_opt {
+                            cmds.push(RoomCommand::EmitBinary {
+                                from: from.to_string(),
+                                data: plain.to_vec(),
+                            });
+                        } else {
+                            let keep = self.peers.get(from).is_some_and(|p| {
+                                if is_direct {
+                                    peer_awaits_dskey_frame(p, &installed_epoch, item_ctr)
+                                } else {
+                                    peer_awaits_skey_frame(p, &installed_epoch, item_ctr)
+                                }
+                            });
+                            if keep {
+                                remaining_bytes = remaining_bytes.saturating_add(data.len());
+                                remaining.push_back(PendingInboundData::Binary {
+                                    data,
+                                    epoch,
+                                    counter,
+                                });
+                            }
+                        }
+                    }
+                }
+            } else {
+                let keep = self.peers.get(from).is_some_and(|p| {
+                    if is_direct {
+                        peer_awaits_dskey_frame(p, &item_ep, item_ctr)
+                    } else {
+                        peer_awaits_skey_frame(p, &item_ep, item_ctr)
+                    }
+                });
+                if keep {
+                    remaining_bytes = remaining_bytes.saturating_add(item.byte_len());
+                    remaining.push_back(item);
+                }
+            }
+        }
+        (remaining, remaining_bytes)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_verified_key_control(
+        &mut self,
+        from: &str,
+        val: Value,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) {
+        if self.peer_delegation_invalid(from, now_ms) {
+            self.evict_invalid_delegated_peers(now_ms, rng, cmds);
+            return;
+        }
+        let Some(kind) = val.get("kind").and_then(Value::as_str) else {
+            return;
+        };
+        match kind {
+            "skey" => {
+                let Ok(skey_msg) = serde_json::from_value::<SkeyMessage>(val) else {
+                    return;
+                };
+                let Some(p) = self.peers.get(from) else {
+                    return;
+                };
+                let (min_gen, retired_epochs, id_keys) = (
+                    p.min_skey_gen,
+                    p.retired_skey_epochs.clone(),
+                    p.identity_keys,
+                );
+                if skey_msg.gen <= min_gen {
+                    return;
+                }
+                if let Some(incoming) = unwrap_skey(
+                    &self.cfg,
+                    &self.room_id,
+                    from,
+                    &self.self_peer_id,
+                    &self.ephemeral_kem,
+                    &skey_msg,
+                ) {
+                    if retired_epochs.contains(&incoming.epoch()) {
+                        return;
+                    }
+                    let Some(spk) = incoming_spk(&skey_msg) else {
+                        return;
+                    };
+                    match (id_keys, &skey_msg.id_sig) {
+                        (Some((ed_pub, mldsa_pub)), Some(sig)) => {
+                            if !verify_skey_identity_sig(
+                                &self.cfg,
+                                &self.room_id,
+                                from,
+                                &incoming.epoch(),
+                                skey_msg.gen,
+                                skey_msg.counter,
+                                &spk,
+                                &ed_pub,
+                                &mldsa_pub,
+                                sig,
+                            ) {
+                                return;
+                            }
+                        }
+                        (None, None) => {}
+                        _ => return,
+                    }
+                    let (installed_epoch, has_media, purge_notify, pending) = {
+                        let peer = self.peers.get_mut(from).expect("exists");
+                        let has_media = incoming.media_secret().is_some();
+                        let ep = incoming.epoch();
+                        let had_media_before = peer
+                            .inbound_skey
+                            .as_ref()
+                            .and_then(|k| k.media_secret())
+                            .is_some();
+                        let is_same_epoch_backfill = peer
+                            .inbound_skey
+                            .as_ref()
+                            .is_some_and(|k| k.epoch() == ep);
+                        let Some(became_current) = (match peer.inbound_skey {
+                            Some(ref mut existing) => {
+                                existing.install_update_with_policy(incoming, skey_msg.purge_prior)
+                            }
+                            None => {
+                                peer.inbound_skey = Some(
+                                    incoming.with_retired_epochs(peer.retired_skey_epochs.clone()),
+                                );
+                                Some(true)
+                            }
+                        }) else {
+                            return;
+                        };
+                        if skey_msg.purge_prior {
+                            peer.min_skey_gen = peer.min_skey_gen.max(skey_msg.gen);
+                        } else {
+                            peer.min_skey_gen = peer
+                                .min_skey_gen
+                                .max(skey_msg.gen.saturating_sub(MAX_PRIOR_SKEY_RATCHETS as u64));
+                        }
+                        let now_has_media = peer
+                            .inbound_skey
+                            .as_ref()
+                            .and_then(|k| k.media_secret())
+                            .is_some();
+                        let purge_notify = if became_current {
+                            if is_same_epoch_backfill {
+                                let gained_media = !had_media_before && now_has_media;
+                                let purge = if now_has_media {
+                                    skey_msg.purge_prior
+                                        || std::mem::take(&mut peer.pending_media_purge)
+                                } else {
+                                    peer.pending_media_purge |= skey_msg.purge_prior;
+                                    false
+                                };
+                                if self.media_enabled
+                                    && (gained_media || (skey_msg.purge_prior && now_has_media))
+                                {
+                                    Some((ep, skey_msg.gen, purge))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                let purge = if has_media {
+                                    skey_msg.purge_prior
+                                        || std::mem::take(&mut peer.pending_media_purge)
+                                } else {
+                                    peer.pending_media_purge |= skey_msg.purge_prior;
+                                    false
+                                };
+                                if self.media_enabled && has_media {
+                                    Some((ep, skey_msg.gen, purge))
+                                } else {
+                                    None
+                                }
+                            }
+                        } else if skey_msg.purge_prior {
+                            if let Some(cur) = peer
+                                .inbound_skey
+                                .as_ref()
+                                .filter(|sk| self.media_enabled && sk.media_secret().is_some())
+                            {
+                                Some((cur.epoch(), cur.gen(), true))
+                            } else {
+                                peer.pending_media_purge = true;
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        peer.pending_inbound_bytes = 0;
+                        (
+                            ep,
+                            has_media,
+                            purge_notify,
+                            std::mem::take(&mut peer.pending_inbound),
+                        )
+                    };
+                    let _ = has_media;
+                    if let Some((notify_ep, notify_gen, purge_prior)) = purge_notify {
+                        cmds.push(RoomCommand::EmitMediaEpochChanged {
+                            peer_id: from.to_string(),
+                            epoch: STANDARD.encode(notify_ep),
+                            gen: notify_gen,
+                            purge_prior,
+                        });
+                    }
+                    let (remaining, remaining_bytes) = self.drain_epoch_queue(
+                        from,
+                        installed_epoch,
+                        false,
+                        pending,
+                        now_ms,
+                        rng,
+                        cmds,
+                    );
+                    if let Some(p) = self.peers.get_mut(from) {
+                        p.pending_inbound = remaining;
+                        p.pending_inbound_bytes = remaining_bytes;
+                    }
+                }
+            }
+            "dskey" => {
+                let Ok(dskey_msg) = serde_json::from_value::<SkeyMessage>(val) else {
+                    return;
+                };
+                let Some(p) = self.peers.get(from) else {
+                    return;
+                };
+                let (min_gen, retired_epochs, id_keys) = (
+                    p.min_dskey_gen,
+                    p.retired_dskey_epochs.clone(),
+                    p.identity_keys,
+                );
+                if dskey_msg.gen <= min_gen {
+                    return;
+                }
+                if let Some(incoming) = unwrap_direct_skey(
+                    &self.cfg,
+                    &self.room_id,
+                    from,
+                    &self.self_peer_id,
+                    &self.ephemeral_kem,
+                    &dskey_msg,
+                ) {
+                    if retired_epochs.contains(&incoming.epoch()) {
+                        return;
+                    }
+                    let Some(spk) = incoming_spk(&dskey_msg) else {
+                        return;
+                    };
+                    match (id_keys, &dskey_msg.id_sig) {
+                        (Some((ed_pub, mldsa_pub)), Some(sig)) => {
+                            if !verify_dskey_identity_sig(
+                                &self.cfg,
+                                &self.room_id,
+                                from,
+                                &self.self_peer_id,
+                                &incoming.epoch(),
+                                dskey_msg.gen,
+                                dskey_msg.counter,
+                                &spk,
+                                &ed_pub,
+                                &mldsa_pub,
+                                sig,
+                            ) {
+                                return;
+                            }
+                        }
+                        (None, None) => {}
+                        _ => return,
+                    }
+                    let (installed_epoch, pending_direct, pending_mixed) = {
+                        let peer = self.peers.get_mut(from).expect("exists");
+                        let ep = incoming.epoch();
+                        let Some(_became_current) = (match peer.inbound_dskey {
+                            Some(ref mut existing) => {
+                                existing.install_update_with_policy(incoming, dskey_msg.purge_prior)
+                            }
+                            None => {
+                                peer.inbound_dskey = Some(
+                                    incoming.with_retired_epochs(peer.retired_dskey_epochs.clone()),
+                                );
+                                Some(true)
+                            }
+                        }) else {
+                            return;
+                        };
+                        if dskey_msg.purge_prior {
+                            peer.min_dskey_gen = peer.min_dskey_gen.max(dskey_msg.gen);
+                        } else {
+                            peer.min_dskey_gen = peer
+                                .min_dskey_gen
+                                .max(dskey_msg.gen.saturating_sub(MAX_PRIOR_SKEY_RATCHETS as u64));
+                        }
+                        peer.pending_direct_inbound_bytes = 0;
+                        peer.pending_inbound_bytes = 0;
+                        (
+                            ep,
+                            std::mem::take(&mut peer.pending_direct_inbound),
+                            std::mem::take(&mut peer.pending_inbound),
+                        )
+                    };
+                    let mut remaining_mixed = VecDeque::new();
+                    let mut remaining_mixed_bytes = 0usize;
+                    for item in pending_mixed {
+                        match item {
+                            PendingInboundData::Json {
+                                env,
+                                from_dc,
+                                raw_len,
+                                epoch,
+                                counter,
+                            } if epoch == installed_epoch => {
+                                let inner_opt = self.peers.get_mut(from).and_then(|p| {
+                                    p.inbound_dskey.as_mut().and_then(|dsk| {
+                                        dsk.open_direct_json(
+                                            &self.cfg,
+                                            &self.room_id,
+                                            from,
+                                            &self.self_peer_id,
+                                            &env,
+                                        )
+                                    })
+                                });
+                                if let Some(inner) = inner_opt {
+                                    self.handle_inner_data(
+                                        from, &inner, from_dc, true, now_ms, rng, cmds,
+                                    );
+                                } else {
+                                    let keep = self.peers.get(from).is_some_and(|p| {
+                                        peer_awaits_dskey_frame(p, &epoch, counter)
+                                            || (!peer_knows_dskey_epoch(p, &epoch)
+                                                && peer_awaits_skey_frame(p, &epoch, counter))
+                                    });
+                                    if keep {
+                                        remaining_mixed_bytes =
+                                            remaining_mixed_bytes.saturating_add(raw_len);
+                                        remaining_mixed.push_back(PendingInboundData::Json {
+                                            env,
+                                            from_dc,
+                                            raw_len,
+                                            epoch,
+                                            counter,
+                                        });
+                                    }
+                                }
+                            }
+                            other => {
+                                remaining_mixed_bytes =
+                                    remaining_mixed_bytes.saturating_add(other.byte_len());
+                                remaining_mixed.push_back(other);
+                            }
+                        }
+                    }
+                    if let Some(p) = self.peers.get_mut(from) {
+                        p.pending_inbound = remaining_mixed;
+                        p.pending_inbound_bytes = remaining_mixed_bytes;
+                    }
+                    let (remaining_direct, remaining_direct_bytes) = self.drain_epoch_queue(
+                        from,
+                        installed_epoch,
+                        true,
+                        pending_direct,
+                        now_ms,
+                        rng,
+                        cmds,
+                    );
+                    if let Some(p) = self.peers.get_mut(from) {
+                        p.pending_direct_inbound = remaining_direct;
+                        p.pending_direct_inbound_bytes = remaining_direct_bytes;
+                    }
+                }
+            }
+            "key_req" => {
+                if !self.check_self_delegation(now_ms, cmds) {
+                    return;
+                }
+                let prev_res_skey_gen = {
+                    let Some(p) = self.peers.get(from) else {
+                        return;
+                    };
+                    if p.last_key_res_ms
+                        .is_some_and(|t| now_ms.saturating_sub(t) < 200)
+                    {
+                        return;
+                    }
+                    p.last_key_res_skey_gen
+                };
+                let want_ep: Option<[u8; 4]> = val
+                    .get("epoch")
+                    .and_then(Value::as_str)
+                    .and_then(|s| STANDARD.decode(s).ok())
+                    .and_then(|b| b.try_into().ok());
+                let direct_opt = val.get("direct").and_then(Value::as_bool);
+                let mut sent_any = false;
+                if direct_opt != Some(true)
+                    && want_ep.is_none_or(|ep| ep == self.outbound_skey.epoch())
+                {
+                    let global_rotate_ok = self
+                        .last_key_req_rotate_ms
+                        .is_none_or(|t| now_ms.saturating_sub(t) >= 1_000);
+                    if self.media_enabled
+                        && self.outbound_skey.counter() > 0
+                        && prev_res_skey_gen < self.outbound_skey.gen()
+                        && global_rotate_ok
+                    {
+                        self.last_key_req_rotate_ms = Some(now_ms);
+                        self.rotate_skey_with_reason(now_ms, rng, false, cmds);
+                        if let Some(p) = self.peers.get_mut(from) {
+                            p.last_key_res_skey_gen = self.outbound_skey.gen();
+                        }
+                        sent_any = true;
+                    } else if self.send_skey_to_with_purge(from, false, now_ms, rng, cmds) {
+                        sent_any = true;
+                    }
+                }
+                if direct_opt != Some(false) {
+                    let match_dskey = self
+                        .peers
+                        .get(from)
+                        .and_then(|p| p.outbound_dskey.as_ref())
+                        .is_some_and(|dsk| want_ep.is_none_or(|ep| ep == dsk.epoch()));
+                    if match_dskey {
+                        if let Some(p) = self.peers.get_mut(from) {
+                            p.dskey_sent_epoch = None;
+                        }
+                        if self.ensure_dskey_for_peer(from, now_ms, rng, cmds).is_ok() {
+                            sent_any = true;
+                        }
+                    }
+                }
+                if sent_any {
+                    if let Some(p) = self.peers.get_mut(from) {
+                        p.last_key_res_ms = Some(now_ms);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_inner_data(
         &mut self,
@@ -2800,6 +3576,10 @@ impl RoomEngine {
                             next_retry_at_ms: None,
                             last_restart_ask_ms: None,
                             last_fast_restart_ms: None,
+                            last_key_req_ms: None,
+                            last_key_req_epoch: None,
+                            last_key_res_ms: None,
+                            last_key_res_skey_gen: 0,
                         },
                     );
                     let hello = self.build_hello_json();
@@ -3003,8 +3783,8 @@ impl RoomEngine {
                                 || (self.media_enabled && self.outbound_skey.counter() > 0)
                             {
                                 self.rotate_skey_with_reason(now_ms, rng, false, &mut cmds);
-                            } else if let Some(cmd) = self.send_skey_to(&from, now_ms, rng) {
-                                cmds.push(cmd);
+                            } else {
+                                self.send_skey_to(&from, now_ms, rng, &mut cmds);
                             }
                             if self.limits.cover_traffic.enabled
                                 && self.limits.cover_traffic.shape_real_traffic
@@ -3021,322 +3801,11 @@ impl RoomEngine {
                             }
                             self.drain_pending_outbound(now_ms, rng, &mut cmds);
                         }
-                        "skey" => {
+                        "skey" | "dskey" | "key_req" => {
                             if !was_verified {
                                 return cmds;
                             }
-                            let Ok(skey_msg) = serde_json::from_value::<SkeyMessage>(val) else {
-                                return cmds;
-                            };
-                            let Some(p) = self.peers.get(&from) else {
-                                return cmds;
-                            };
-                            let (min_gen, retired_epochs, id_keys, del_invalid) = {
-                                let invalid = p.delegation.as_ref().is_some_and(|d| {
-                                    (now_ms / 1000) >= d.expires_at
-                                        || self.revocations.is_delegation_revoked(d)
-                                });
-                                (
-                                    p.min_skey_gen,
-                                    p.retired_skey_epochs.clone(),
-                                    p.identity_keys,
-                                    invalid,
-                                )
-                            };
-                            if del_invalid || skey_msg.gen <= min_gen {
-                                return cmds;
-                            }
-                            if let Some(incoming) = unwrap_skey(
-                                &self.cfg,
-                                &self.room_id,
-                                &from,
-                                &self.self_peer_id,
-                                &self.ephemeral_kem,
-                                &skey_msg,
-                            ) {
-                                if retired_epochs.contains(&incoming.epoch()) {
-                                    return cmds;
-                                }
-                                let spk = incoming_spk(&skey_msg);
-                                let Some(spk) = spk else {
-                                    return cmds;
-                                };
-                                match (id_keys, &skey_msg.id_sig) {
-                                    (Some((ed_pub, mldsa_pub)), Some(sig)) => {
-                                        if !verify_skey_identity_sig(
-                                            &self.cfg,
-                                            &self.room_id,
-                                            &from,
-                                            &incoming.epoch(),
-                                            skey_msg.gen,
-                                            skey_msg.counter,
-                                            &spk,
-                                            &ed_pub,
-                                            &mldsa_pub,
-                                            sig,
-                                        ) {
-                                            return cmds;
-                                        }
-                                    }
-                                    (None, None) => {}
-                                    _ => return cmds,
-                                }
-                                let (installed_epoch, purge_prior, pending) = {
-                                    let peer = self.peers.get_mut(&from).expect("exists");
-                                    let has_media = incoming.media_secret().is_some();
-                                    let ep = incoming.epoch();
-                                    let installed = match peer.inbound_skey {
-                                        Some(ref mut existing) => existing.install_update(incoming),
-                                        None => {
-                                            peer.inbound_skey = Some(incoming.with_retired_epochs(
-                                                peer.retired_skey_epochs.clone(),
-                                            ));
-                                            true
-                                        }
-                                    };
-                                    if !installed {
-                                        return cmds;
-                                    }
-                                    peer.min_skey_gen = skey_msg.gen;
-                                    peer.pending_inbound_bytes = 0;
-                                    let purge = if has_media {
-                                        skey_msg.purge_prior
-                                            || std::mem::take(&mut peer.pending_media_purge)
-                                    } else {
-                                        peer.pending_media_purge |= skey_msg.purge_prior;
-                                        false
-                                    };
-                                    (
-                                        if has_media { Some(ep) } else { None },
-                                        purge,
-                                        std::mem::take(&mut peer.pending_inbound),
-                                    )
-                                };
-                                if self.media_enabled {
-                                    if let Some(ep) = installed_epoch {
-                                        cmds.push(RoomCommand::EmitMediaEpochChanged {
-                                            peer_id: from.clone(),
-                                            epoch: STANDARD.encode(ep),
-                                            gen: skey_msg.gen,
-                                            purge_prior,
-                                        });
-                                    }
-                                }
-                                for item in pending {
-                                    match item {
-                                        PendingInboundData::Json { env, from_dc } => {
-                                            let inner_opt =
-                                                self.peers.get_mut(&from).and_then(|p| {
-                                                    p.inbound_skey.as_mut().and_then(|sk| {
-                                                        sk.open_data_json(
-                                                            &self.cfg,
-                                                            &self.room_id,
-                                                            &from,
-                                                            &env,
-                                                        )
-                                                    })
-                                                });
-                                            if let Some(inner) = inner_opt {
-                                                self.handle_inner_data(
-                                                    &from, &inner, from_dc, false, now_ms, rng,
-                                                    &mut cmds,
-                                                );
-                                            }
-                                        }
-                                        PendingInboundData::Binary(data) => {
-                                            let plain_opt =
-                                                self.peers.get_mut(&from).and_then(|p| {
-                                                    p.inbound_skey.as_mut().and_then(|sk| {
-                                                        sk.open_data_binary(
-                                                            &self.cfg,
-                                                            &self.room_id,
-                                                            &from,
-                                                            &data,
-                                                        )
-                                                    })
-                                                });
-                                            if let Some(plain) = plain_opt {
-                                                cmds.push(RoomCommand::EmitBinary {
-                                                    from: from.clone(),
-                                                    data: plain.to_vec(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        "dskey" => {
-                            if !was_verified {
-                                return cmds;
-                            }
-                            let Ok(dskey_msg) = serde_json::from_value::<SkeyMessage>(val) else {
-                                return cmds;
-                            };
-                            let del_invalid = self.peer_delegation_invalid(&from, now_ms);
-                            let Some(p) = self.peers.get(&from) else {
-                                return cmds;
-                            };
-                            let (min_gen, retired_epochs, id_keys) = (
-                                p.min_dskey_gen,
-                                p.retired_dskey_epochs.clone(),
-                                p.identity_keys,
-                            );
-                            if del_invalid || dskey_msg.gen <= min_gen {
-                                return cmds;
-                            }
-                            if let Some(incoming) = unwrap_direct_skey(
-                                &self.cfg,
-                                &self.room_id,
-                                &from,
-                                &self.self_peer_id,
-                                &self.ephemeral_kem,
-                                &dskey_msg,
-                            ) {
-                                if retired_epochs.contains(&incoming.epoch()) {
-                                    return cmds;
-                                }
-                                let Some(spk) = incoming_spk(&dskey_msg) else {
-                                    return cmds;
-                                };
-                                match (id_keys, &dskey_msg.id_sig) {
-                                    (Some((ed_pub, mldsa_pub)), Some(sig)) => {
-                                        if !verify_dskey_identity_sig(
-                                            &self.cfg,
-                                            &self.room_id,
-                                            &from,
-                                            &self.self_peer_id,
-                                            &incoming.epoch(),
-                                            dskey_msg.gen,
-                                            dskey_msg.counter,
-                                            &spk,
-                                            &ed_pub,
-                                            &mldsa_pub,
-                                            sig,
-                                        ) {
-                                            return cmds;
-                                        }
-                                    }
-                                    (None, None) => {}
-                                    _ => return cmds,
-                                }
-                                let (pending_direct, pending_mixed) = {
-                                    let peer = self.peers.get_mut(&from).expect("exists");
-                                    let installed = match peer.inbound_dskey {
-                                        Some(ref mut existing) => existing.install_update(incoming),
-                                        None => {
-                                            peer.inbound_dskey = Some(incoming.with_retired_epochs(
-                                                peer.retired_dskey_epochs.clone(),
-                                            ));
-                                            true
-                                        }
-                                    };
-                                    if !installed {
-                                        return cmds;
-                                    }
-                                    peer.min_dskey_gen = dskey_msg.gen;
-                                    peer.pending_direct_inbound_bytes = 0;
-                                    let pd = std::mem::take(&mut peer.pending_direct_inbound);
-                                    let pm = if peer.inbound_skey.is_none() {
-                                        std::mem::take(&mut peer.pending_inbound)
-                                    } else {
-                                        VecDeque::new()
-                                    };
-                                    (pd, pm)
-                                };
-                                let mut remaining_mixed = VecDeque::new();
-                                let mut remaining_mixed_bytes = 0usize;
-                                for item in pending_mixed {
-                                    match item {
-                                        PendingInboundData::Json { env, from_dc } => {
-                                            let inner_opt =
-                                                self.peers.get_mut(&from).and_then(|p| {
-                                                    p.inbound_dskey.as_mut().and_then(|dsk| {
-                                                        dsk.open_direct_json(
-                                                            &self.cfg,
-                                                            &self.room_id,
-                                                            &from,
-                                                            &self.self_peer_id,
-                                                            &env,
-                                                        )
-                                                    })
-                                                });
-                                            if let Some(inner) = inner_opt {
-                                                self.handle_inner_data(
-                                                    &from, &inner, from_dc, true, now_ms, rng,
-                                                    &mut cmds,
-                                                );
-                                            } else {
-                                                remaining_mixed_bytes = remaining_mixed_bytes
-                                                    .saturating_add(env.ct.len());
-                                                remaining_mixed.push_back(
-                                                    PendingInboundData::Json { env, from_dc },
-                                                );
-                                            }
-                                        }
-                                        PendingInboundData::Binary(data) => {
-                                            remaining_mixed_bytes = remaining_mixed_bytes
-                                                .saturating_add(data.len());
-                                            remaining_mixed
-                                                .push_back(PendingInboundData::Binary(data));
-                                        }
-                                    }
-                                }
-                                if !remaining_mixed.is_empty() {
-                                    if let Some(p) = self.peers.get_mut(&from) {
-                                        p.pending_inbound = remaining_mixed;
-                                        p.pending_inbound_bytes = remaining_mixed_bytes;
-                                    }
-                                } else if let Some(p) = self.peers.get_mut(&from) {
-                                    if p.inbound_skey.is_none() {
-                                        p.pending_inbound_bytes = 0;
-                                    }
-                                }
-                                for item in pending_direct {
-                                    match item {
-                                        PendingInboundData::Json { env, from_dc } => {
-                                            let inner_opt =
-                                                self.peers.get_mut(&from).and_then(|p| {
-                                                    p.inbound_dskey.as_mut().and_then(|dsk| {
-                                                        dsk.open_direct_json(
-                                                            &self.cfg,
-                                                            &self.room_id,
-                                                            &from,
-                                                            &self.self_peer_id,
-                                                            &env,
-                                                        )
-                                                    })
-                                                });
-                                            if let Some(inner) = inner_opt {
-                                                self.handle_inner_data(
-                                                    &from, &inner, from_dc, true, now_ms, rng,
-                                                    &mut cmds,
-                                                );
-                                            }
-                                        }
-                                        PendingInboundData::Binary(data) => {
-                                            let plain_opt =
-                                                self.peers.get_mut(&from).and_then(|p| {
-                                                    p.inbound_dskey.as_mut().and_then(|dsk| {
-                                                        dsk.open_direct_binary(
-                                                            &self.cfg,
-                                                            &self.room_id,
-                                                            &from,
-                                                            &self.self_peer_id,
-                                                            &data,
-                                                        )
-                                                    })
-                                                });
-                                            if let Some(plain) = plain_opt {
-                                                cmds.push(RoomCommand::EmitBinary {
-                                                    from: from.clone(),
-                                                    data: plain.to_vec(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            self.handle_verified_key_control(&from, val, now_ms, rng, &mut cmds);
                         }
                         "offer" => {
                             if self.is_offerer(&from) {
@@ -3688,6 +4157,11 @@ impl RoomEngine {
                     return cmds;
                 }
 
+                // Control envelopes (cn.is_some()) must never fall through to the data path.
+                if env.cn.is_some() {
+                    return cmds;
+                }
+
                 // Otherwise try data path (group Sender Key, then pairwise direct Sender Key).
                 if self.peer_delegation_invalid(&from, now_ms) {
                     self.evict_invalid_delegated_peers(now_ms, rng, &mut cmds);
@@ -3719,33 +4193,36 @@ impl RoomEngine {
                 };
                 if let Some((inner, is_direct)) = opened_opt {
                     self.handle_inner_data(&from, &inner, false, is_direct, now_ms, rng, &mut cmds);
-                } else {
-                    let peer = self.peers.get_mut(&from).expect("exists");
-                    if peer.verified && peer.inbound_skey.is_none() {
-                        if peer.pending_inbound.len() < MAX_PENDING_INBOUND_FRAMES
-                            && peer.pending_inbound_bytes.saturating_add(payload.len())
-                                <= self.limits.max_assembly_bytes
-                        {
-                            peer.pending_inbound_bytes += payload.len();
-                            peer.pending_inbound.push_back(PendingInboundData::Json {
-                                env,
-                                from_dc: false,
-                            });
-                        }
-                    } else if peer.verified && peer.inbound_dskey.is_none() {
-                        if peer.pending_direct_inbound.len() < MAX_PENDING_INBOUND_FRAMES
-                            && peer
-                                .pending_direct_inbound_bytes
-                                .saturating_add(payload.len())
-                                <= self.limits.max_assembly_bytes
-                        {
-                            peer.pending_direct_inbound_bytes += payload.len();
-                            peer.pending_direct_inbound
-                                .push_back(PendingInboundData::Json {
+                } else if let Some((ep, ctr)) = extract_json_data_iv(&env) {
+                    let req_ep = {
+                        let peer = self.peers.get_mut(&from).expect("exists");
+                        if peer.verified && peer_awaits_skey_frame(peer, &ep, ctr) {
+                            let raw_len = payload.len();
+                            push_pending_fifo(
+                                &mut peer.pending_inbound,
+                                &mut peer.pending_inbound_bytes,
+                                self.limits.max_assembly_bytes,
+                                PendingInboundData::Json {
                                     env,
                                     from_dc: false,
-                                });
+                                    raw_len,
+                                    epoch: ep,
+                                    counter: ctr,
+                                },
+                            );
+                            if !peer_knows_skey_epoch(peer, &ep)
+                                && !peer_knows_dskey_epoch(peer, &ep)
+                            {
+                                Some(ep)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         }
+                    };
+                    if let Some(missing_ep) = req_ep {
+                        self.maybe_send_key_req(&from, None, missing_ep, now_ms, &mut cmds);
                     }
                 }
             }
@@ -3761,6 +4238,38 @@ impl RoomEngine {
                 let Some(env) = JsonEnvelope::from_json_str(&text) else {
                     return cmds;
                 };
+                // Key-rotation control envelopes travel on DC ahead of data frames and share
+                // the same conn_nonce + IV replay window as WS signaling.
+                if env.cn.is_some() {
+                    if !self.peers.get(&from).is_some_and(|p| p.verified) {
+                        return cmds;
+                    }
+                    let Ok(k_sig) = derive_sig_key(&self.secret, &self.cfg, &from) else {
+                        return cmds;
+                    };
+                    let ctrl_val = self.peers.get_mut(&from).and_then(|peer| {
+                        open_control(
+                            &self.cfg,
+                            &self.room_id,
+                            &from,
+                            &self.self_peer_id,
+                            &k_sig,
+                            &env,
+                            &mut peer.control_replay,
+                            self.limits.max_json_depth,
+                        )
+                    });
+                    if let Some(val) = ctrl_val {
+                        if val
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .is_some_and(|k| matches!(k, "skey" | "dskey" | "key_req"))
+                        {
+                            self.handle_verified_key_control(&from, val, now_ms, rng, &mut cmds);
+                        }
+                    }
+                    return cmds;
+                }
                 let opened_opt = match self.peers.get_mut(&from) {
                     Some(p) => {
                         let group = p
@@ -3789,25 +4298,46 @@ impl RoomEngine {
                 };
                 if let Some((inner, is_direct)) = opened_opt {
                     self.handle_inner_data(&from, &inner, true, is_direct, now_ms, rng, &mut cmds);
-                } else if let Some(p) = self.peers.get_mut(&from) {
-                    if p.verified && p.inbound_skey.is_none() {
-                        if p.pending_inbound.len() < MAX_PENDING_INBOUND_FRAMES
-                            && p.pending_inbound_bytes.saturating_add(text.len())
-                                <= self.limits.max_assembly_bytes
-                        {
-                            p.pending_inbound_bytes += text.len();
-                            p.pending_inbound
-                                .push_back(PendingInboundData::Json { env, from_dc: true });
+                } else if let Some((ep, ctr)) = extract_json_data_iv(&env) {
+                    let req_ep = self.peers.get_mut(&from).and_then(|p| {
+                        if !p.verified {
+                            return None;
                         }
-                    } else if p.verified && p.inbound_dskey.is_none() {
-                        if p.pending_direct_inbound.len() < MAX_PENDING_INBOUND_FRAMES
-                            && p.pending_direct_inbound_bytes.saturating_add(text.len())
-                                <= self.limits.max_assembly_bytes
-                        {
-                            p.pending_direct_inbound_bytes += text.len();
-                            p.pending_direct_inbound
-                                .push_back(PendingInboundData::Json { env, from_dc: true });
+                        let unknown_both =
+                            !peer_knows_skey_epoch(p, &ep) && !peer_knows_dskey_epoch(p, &ep);
+                        let backfill_skey = p
+                            .inbound_skey
+                            .as_ref()
+                            .is_some_and(|k| k.knows_epoch(&ep) && k.awaits_key_for_frame(&ep, ctr));
+                        let backfill_dskey = p
+                            .inbound_dskey
+                            .as_ref()
+                            .is_some_and(|k| k.knows_epoch(&ep) && k.awaits_key_for_frame(&ep, ctr));
+                        if unknown_both || backfill_skey || backfill_dskey {
+                            let raw_len = text.len();
+                            push_pending_fifo(
+                                &mut p.pending_inbound,
+                                &mut p.pending_inbound_bytes,
+                                self.limits.max_assembly_bytes,
+                                PendingInboundData::Json {
+                                    env,
+                                    from_dc: true,
+                                    raw_len,
+                                    epoch: ep,
+                                    counter: ctr,
+                                },
+                            );
+                            if unknown_both {
+                                Some(ep)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         }
+                    });
+                    if let Some(missing_ep) = req_ep {
+                        self.maybe_send_key_req(&from, None, missing_ep, now_ms, &mut cmds);
                     }
                 }
             }
@@ -3821,20 +4351,8 @@ impl RoomEngine {
                     return cmds;
                 }
                 if data.first() == Some(&PREFIX_BINARY_DIRECT) {
-                    let plain_opt = match self.peers.get_mut(&from) {
-                        Some(p) if p.inbound_dskey.is_none() => {
-                            if p.verified
-                                && p.pending_direct_inbound.len() < MAX_PENDING_INBOUND_FRAMES
-                                && p.pending_direct_inbound_bytes.saturating_add(data.len())
-                                    <= self.limits.max_assembly_bytes
-                            {
-                                p.pending_direct_inbound_bytes += data.len();
-                                p.pending_direct_inbound
-                                    .push_back(PendingInboundData::Binary(data));
-                            }
-                            return cmds;
-                        }
-                        Some(p) => p.inbound_dskey.as_mut().and_then(|dsk| {
+                    let plain_opt = self.peers.get_mut(&from).and_then(|p| {
+                        p.inbound_dskey.as_mut().and_then(|dsk| {
                             dsk.open_direct_binary(
                                 &self.cfg,
                                 &self.room_id,
@@ -3842,50 +4360,97 @@ impl RoomEngine {
                                 &self.self_peer_id,
                                 &data,
                             )
-                        }),
-                        None => None,
-                    };
+                        })
+                    });
                     if let Some(plain) = plain_opt {
                         cmds.push(RoomCommand::EmitBinary {
                             from,
                             data: plain.to_vec(),
                         });
+                    } else if let Some((ep, ctr)) = extract_binary_iv(&data, PREFIX_BINARY_DIRECT) {
+                        let req_ep = self.peers.get_mut(&from).and_then(|p| {
+                            if p.verified && peer_awaits_dskey_frame(p, &ep, ctr) {
+                                push_pending_fifo(
+                                    &mut p.pending_direct_inbound,
+                                    &mut p.pending_direct_inbound_bytes,
+                                    self.limits.max_assembly_bytes,
+                                    PendingInboundData::Binary {
+                                        data,
+                                        epoch: ep,
+                                        counter: ctr,
+                                    },
+                                );
+                                if !peer_knows_dskey_epoch(p, &ep) {
+                                    Some(ep)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(missing_ep) = req_ep {
+                            self.maybe_send_key_req(
+                                &from,
+                                Some(true),
+                                missing_ep,
+                                now_ms,
+                                &mut cmds,
+                            );
+                        }
                     }
                     return cmds;
                 }
-                let plain_opt = match self.peers.get_mut(&from) {
-                    Some(p) if p.inbound_skey.is_none() => {
-                        if p.verified
-                            && p.pending_inbound.len() < MAX_PENDING_INBOUND_FRAMES
-                            && p.pending_inbound_bytes.saturating_add(data.len())
-                                <= self.limits.max_assembly_bytes
-                        {
-                            p.pending_inbound_bytes += data.len();
-                            p.pending_inbound
-                                .push_back(PendingInboundData::Binary(data));
-                        }
-                        return cmds;
-                    }
-                    Some(p) => p
-                        .inbound_skey
+                let plain_opt = self.peers.get_mut(&from).and_then(|p| {
+                    p.inbound_skey
                         .as_mut()
-                        .and_then(|sk| sk.open_data_binary(&self.cfg, &self.room_id, &from, &data)),
-                    None => None,
-                };
+                        .and_then(|sk| sk.open_data_binary(&self.cfg, &self.room_id, &from, &data))
+                });
                 if let Some(plain) = plain_opt {
                     cmds.push(RoomCommand::EmitBinary {
                         from,
                         data: plain.to_vec(),
                     });
+                } else if let Some((ep, ctr)) = extract_binary_iv(&data, PREFIX_BINARY_DC) {
+                    let req_ep = self.peers.get_mut(&from).and_then(|p| {
+                        if p.verified && peer_awaits_skey_frame(p, &ep, ctr) {
+                            push_pending_fifo(
+                                &mut p.pending_inbound,
+                                &mut p.pending_inbound_bytes,
+                                self.limits.max_assembly_bytes,
+                                PendingInboundData::Binary {
+                                    data,
+                                    epoch: ep,
+                                    counter: ctr,
+                                },
+                            );
+                            if !peer_knows_skey_epoch(p, &ep) {
+                                Some(ep)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(missing_ep) = req_ep {
+                        self.maybe_send_key_req(&from, Some(false), missing_ep, now_ms, &mut cmds);
+                    }
                 }
             }
 
             RoomInput::DcOpen { peer_id } => {
+                let mut should_push_keys = false;
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
+                    let was_open = peer.dc_open;
                     peer.dc_open = true;
                     peer.dc_negotiation_started_ms = None;
                     peer.restart_attempt = 0;
                     peer.next_retry_at_ms = None;
+                    should_push_keys = peer.verified && !was_open;
+                }
+                if should_push_keys {
+                    self.push_keys_on_dc_open(&peer_id, now_ms, rng, &mut cmds);
                 }
             }
 
@@ -4545,27 +5110,34 @@ mod tests {
             .inbound_skey
             .is_none());
 
-        // Early DC text + binary arrive before A's skey -> buffered!
-        assert!(b
-            .handle_input(
-                1005,
-                &mut rng_b,
-                RoomInput::DcText {
-                    from: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                    text: dc_text,
-                },
-            )
-            .is_empty());
-        assert!(b
-            .handle_input(
-                1005,
-                &mut rng_b,
-                RoomInput::DcBinary {
-                    from: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                    data: dc_bin,
-                },
-            )
-            .is_empty());
+        // Early DC text + binary arrive before A's skey -> buffered (no data emitted yet; rate-limited key_req sent once).
+        let early_txt_cmds = b.handle_input(
+            1005,
+            &mut rng_b,
+            RoomInput::DcText {
+                from: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                text: dc_text,
+            },
+        );
+        assert!(!early_txt_cmds.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitMessage { .. } | RoomCommand::EmitBinary { .. }
+        )));
+        assert!(early_txt_cmds
+            .iter()
+            .any(|c| matches!(c, RoomCommand::SendWsSignal { .. })));
+        let early_bin_cmds = b.handle_input(
+            1005,
+            &mut rng_b,
+            RoomInput::DcBinary {
+                from: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                data: dc_bin,
+            },
+        );
+        assert!(
+            early_bin_cmds.is_empty(),
+            "same-epoch key_req within cooldown must be rate-limited"
+        );
         assert_eq!(
             b.peers["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
                 .pending_inbound
@@ -5335,5 +5907,479 @@ mod tests {
         let dc_bin_slot = s_a.handle_input(1_600, &mut sr_a, RoomInput::TimerTick);
         assert!(dc_bin_slot.iter().any(|c| matches!(c, RoomCommand::SendDcText { .. })));
         assert!(!dc_bin_slot.iter().any(|c| matches!(c, RoomCommand::SendDcBinary { .. })));
+    }
+
+    #[test]
+    fn key_rotation_over_dc_buffers_unknown_epoch_and_recovers_via_key_req() {
+        let pid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let pid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let limits = RoomLimits {
+            skey_rotate_frames: 2,
+            ..RoomLimits::default()
+        };
+        let (mut a, mut b, mut rng_a, mut rng_b) =
+            connect_pair_with_limits(limits.clone(), limits, 1_000);
+
+        // Open DC on both sides.
+        a.handle_input(1_010, &mut rng_a, RoomInput::DcOpen { peer_id: pid_b.clone() });
+        b.handle_input(1_010, &mut rng_b, RoomInput::DcOpen { peer_id: pid_a.clone() });
+
+        // Case 1: dskey dual-path delivery (SendDcText carries dskey ahead of SendDcBinary)
+        // succeeds across 5 rotations (10 frames) even when WS signals are completely dropped!
+        let mut received_bins = Vec::new();
+        for i in 0..10u8 {
+            let payload = vec![i; 16];
+            let cmds = a.send_binary_to(1_020 + u64::from(i), &mut rng_a, &pid_b, &payload).unwrap();
+            for cmd in cmds {
+                match cmd {
+                    RoomCommand::SendDcText { to, text } if to == pid_b => {
+                        for ev in b.handle_input(
+                            1_021 + u64::from(i),
+                            &mut rng_b,
+                            RoomInput::DcText { from: pid_a.clone(), text },
+                        ) {
+                            if let RoomCommand::EmitBinary { data, .. } = ev {
+                                received_bins.push(data);
+                            }
+                        }
+                    }
+                    RoomCommand::SendDcBinary { to, data } if to == pid_b => {
+                        for ev in b.handle_input(
+                            1_021 + u64::from(i),
+                            &mut rng_b,
+                            RoomInput::DcBinary { from: pid_a.clone(), data },
+                        ) {
+                            if let RoomCommand::EmitBinary { data, .. } = ev {
+                                received_bins.push(data);
+                            }
+                        }
+                    }
+                    // Intentionally drop all WS signals!
+                    RoomCommand::SendWsSignal { .. } => {}
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(received_bins.len(), 10);
+        for (i, d) in received_bins.iter().enumerate() {
+            assert_eq!(d, &vec![i as u8; 16]);
+        }
+        assert!(b.peers[&pid_a].inbound_dskey.is_some());
+
+        // Case 2: Withhold BOTH DC and WS rotated dskey while B already has an older inbound_dskey.
+        // Frames 10, 11 (epoch N+1) and 12 (epoch N+2) arrive at B before their keys!
+        let mut withheld_keys: Vec<String> = Vec::new();
+        let mut key_req_wires: Vec<String> = Vec::new();
+        let mut early_events = Vec::new();
+        for (step, val) in [(0u64, 0xA1u8), (1, 0xA2), (2, 0xA3)] {
+            let cmds = if step == 2 {
+                a.send_json_to(3_000 + step * 10, &mut rng_a, &pid_b, json!({ "v": val })).unwrap()
+            } else {
+                a.send_binary_to(3_000 + step * 10, &mut rng_a, &pid_b, &vec![val; 12]).unwrap()
+            };
+            for cmd in cmds {
+                match cmd {
+                    RoomCommand::SendDcText { to, text } if to == pid_b => {
+                        let env = JsonEnvelope::from_json_str(&text).unwrap();
+                        if env.cn.is_some() {
+                            withheld_keys.push(text);
+                        } else {
+                            for ev in b.handle_input(
+                                3_005 + step * 10,
+                                &mut rng_b,
+                                RoomInput::DcText { from: pid_a.clone(), text },
+                            ) {
+                                match ev {
+                                    RoomCommand::SendWsSignal { payload, .. } => key_req_wires.push(payload),
+                                    other => early_events.push(other),
+                                }
+                            }
+                        }
+                    }
+                    RoomCommand::SendDcBinary { to, data } if to == pid_b => {
+                        for ev in b.handle_input(
+                            3_005 + step * 10,
+                            &mut rng_b,
+                            RoomInput::DcBinary { from: pid_a.clone(), data },
+                        ) {
+                            match ev {
+                                RoomCommand::SendWsSignal { payload, .. } => key_req_wires.push(payload),
+                                other => early_events.push(other),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(!withheld_keys.is_empty(), "expected rotated dskey control frame");
+        assert!(!key_req_wires.is_empty(), "expected key_req for unknown epoch");
+        assert!(!early_events.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitBinary { .. } | RoomCommand::EmitMessage { .. }
+        )));
+
+        // Deliver withheld keys; all 3 buffered frames must drain and decrypt!
+        let mut drained_bins = Vec::new();
+        let mut drained_msgs = Vec::new();
+        for (i, k) in withheld_keys.into_iter().enumerate() {
+            for ev in b.handle_input(
+                3_100 + i as u64,
+                &mut rng_b,
+                RoomInput::WsSignal { from: pid_a.clone(), payload: k },
+            ) {
+                match ev {
+                    RoomCommand::EmitBinary { data, .. } => drained_bins.push(data),
+                    RoomCommand::EmitMessage { payload, .. } => drained_msgs.push(payload),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(drained_bins, vec![vec![0xA1u8; 12], vec![0xA2u8; 12]]);
+        assert_eq!(drained_msgs, vec![json!({ "v": 0xA3u8 })]);
+
+        // Case 3: Tampered frame on a KNOWN epoch must NOT be buffered and must NOT emit key_req.
+        let mut known_ep_frame = vec![PREFIX_BINARY_DIRECT];
+        let known_ep = b.peers[&pid_a].inbound_dskey.as_ref().unwrap().epoch();
+        known_ep_frame.extend_from_slice(&known_ep);
+        known_ep_frame.extend_from_slice(&99u64.to_be_bytes());
+        known_ep_frame.extend_from_slice(&vec![0xEEu8; 280]);
+        let before_pending = b.peers[&pid_a].pending_direct_inbound.len();
+        let bad_cmds = b.handle_input(
+            5_000,
+            &mut rng_b,
+            RoomInput::DcBinary { from: pid_a.clone(), data: known_ep_frame },
+        );
+        assert!(bad_cmds.is_empty());
+        assert_eq!(b.peers[&pid_a].pending_direct_inbound.len(), before_pending);
+
+        // Case 4: Dropped skey over WS-only relay is recovered via key_req!
+        a.handle_input(5_010, &mut rng_a, RoomInput::DcClosed { peer_id: pid_b.clone() });
+        b.handle_input(5_010, &mut rng_b, RoomInput::DcClosed { peer_id: pid_a.clone() });
+        // Trigger skey rotation (skey_rotate_frames = 2) and drop the rotated skey!
+        let _ = a.handle_input(5_020, &mut rng_a, RoomInput::SendJson { payload: json!({"g": 1}) });
+        let _ = a.handle_input(5_021, &mut rng_a, RoomInput::SendJson { payload: json!({"g": 2}) });
+        let rot_cmds = a.handle_input(5_022, &mut rng_a, RoomInput::SendJson { payload: json!({"g": 3}) });
+        let mut g3_data_wire = None;
+        for c in rot_cmds {
+            if let RoomCommand::SendWsSignal { to, payload } = c {
+                if to == pid_b {
+                    let env = JsonEnvelope::from_json_str(&payload).unwrap();
+                    if env.cn.is_none() {
+                        g3_data_wire = Some(payload);
+                    }
+                }
+            }
+        }
+        let g3_wire = g3_data_wire.expect("expected rotated skey data frame");
+        let b_req_cmds = b.handle_input(
+            6_000,
+            &mut rng_b,
+            RoomInput::WsSignal { from: pid_a.clone(), payload: g3_wire },
+        );
+        let req_wire = b_req_cmds
+            .into_iter()
+            .find_map(|c| match c {
+                RoomCommand::SendWsSignal { to, payload } if to == pid_a => Some(payload),
+                _ => None,
+            })
+            .expect("expected key_req from B");
+        let a_res_cmds = a.handle_input(
+            6_010,
+            &mut rng_a,
+            RoomInput::WsSignal { from: pid_b.clone(), payload: req_wire },
+        );
+        for c in a_res_cmds {
+            if let RoomCommand::SendWsSignal { to, payload } = c {
+                if to == pid_b {
+                    let _ = b.handle_input(
+                        6_020,
+                        &mut rng_b,
+                        RoomInput::WsSignal { from: pid_a.clone(), payload },
+                    );
+                }
+            }
+        }
+        // Ratcheted forward secrecy preserves counter=1; subsequent frame g:4 recovers immediately!
+        let g4_cmds = a.handle_input(6_030, &mut rng_a, RoomInput::SendJson { payload: json!({"g": 4}) });
+        let mut recovered = Vec::new();
+        for c in g4_cmds {
+            if let RoomCommand::SendWsSignal { to, payload } = c {
+                if to == pid_b {
+                    for ev in b.handle_input(
+                        6_040,
+                        &mut rng_b,
+                        RoomInput::WsSignal { from: pid_a.clone(), payload },
+                    ) {
+                        if let RoomCommand::EmitMessage { payload, .. } = ev {
+                            recovered.push(payload);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(recovered, vec![json!({"g": 4})]);
+    }
+
+    #[test]
+    fn dual_path_out_of_order_dskey_and_purge_prior_floor() {
+        let pid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let pid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let limits = RoomLimits {
+            skey_rotate_frames: 2,
+            ..RoomLimits::default()
+        };
+        let (mut a, mut b, mut rng_a, mut rng_b) =
+            connect_pair_with_limits(limits.clone(), limits, 1_000);
+        a.handle_input(1_010, &mut rng_a, RoomInput::DcOpen { peer_id: pid_b.clone() });
+        b.handle_input(1_010, &mut rng_b, RoomInput::DcOpen { peer_id: pid_a.clone() });
+
+        // Capture 8 frames across 4 dskey generations (2 frames per gen).
+        let mut ws_keys = Vec::new();
+        let mut dc_stream = Vec::new();
+        for i in 0..8u8 {
+            let cmds = a.send_binary_to(1_020 + u64::from(i), &mut rng_a, &pid_b, &[i; 10]).unwrap();
+            for c in cmds {
+                match c {
+                    RoomCommand::SendWsSignal { to, payload } if to == pid_b => ws_keys.push(payload),
+                    RoomCommand::SendDcText { to, text } if to == pid_b => dc_stream.push((true, text, Vec::new())),
+                    RoomCommand::SendDcBinary { to, data } if to == pid_b => dc_stream.push((false, String::new(), data)),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(ws_keys.len(), 4);
+        // Simulate WS overtaking DC: deliver gen=2 (idx 1) and gen=4 (idx 3) first over WS.
+        let _ = b.handle_input(1_050, &mut rng_b, RoomInput::WsSignal { from: pid_a.clone(), payload: ws_keys[1].clone() });
+        let _ = b.handle_input(1_051, &mut rng_b, RoomInput::WsSignal { from: pid_a.clone(), payload: ws_keys[3].clone() });
+        // Now replay full DC stream (gen=1,2,3,4 keys + 8 binary frames) — all 8/8 must decrypt in order!
+        let mut got = Vec::new();
+        for (idx, (is_txt, txt, bin)) in dc_stream.into_iter().enumerate() {
+            let inp = if is_txt {
+                RoomInput::DcText { from: pid_a.clone(), text: txt }
+            } else {
+                RoomInput::DcBinary { from: pid_a.clone(), data: bin }
+            };
+            for ev in b.handle_input(1_060 + idx as u64, &mut rng_b, inp) {
+                if let RoomCommand::EmitBinary { data, .. } = ev {
+                    got.push(data[0]);
+                }
+            }
+        }
+        assert_eq!(got, (0..8u8).collect::<Vec<_>>());
+
+        // Case 2: purge_prior = true wipes prior_ratchets and rejects late pre-purge skey & data.
+        let _ = a.handle_input(2_000, &mut rng_a, RoomInput::DcClosed { peer_id: pid_b.clone() });
+        let _ = b.handle_input(2_000, &mut rng_b, RoomInput::DcClosed { peer_id: pid_a.clone() });
+        let mut skeys_pre = Vec::new();
+        let mut pre_data = Vec::new();
+        for i in 0..4u8 {
+            let cmds = a.handle_input(2_010 + u64::from(i), &mut rng_a, RoomInput::SendJson { payload: json!({ "pre": i }) });
+            for c in cmds {
+                if let RoomCommand::SendWsSignal { to, payload } = c {
+                    if to == pid_b {
+                        let env = JsonEnvelope::from_json_str(&payload).unwrap();
+                        if env.cn.is_some() { skeys_pre.push(payload); } else { pre_data.push(payload); }
+                    }
+                }
+            }
+        }
+        // Trigger a purge_prior rotation on A (as done on eviction/revocation).
+        let mut purge_cmds = Vec::new();
+        a.rotate_skey_with_reason(2_050, &mut rng_a, true, &mut purge_cmds);
+        let purge_skey = purge_cmds
+            .into_iter()
+            .find_map(|c| match c {
+                RoomCommand::SendWsSignal { to, payload } if to == pid_b => Some(payload),
+                _ => None,
+            })
+            .expect("purge_prior skey");
+        let _ = b.handle_input(2_060, &mut rng_b, RoomInput::WsSignal { from: pid_a.clone(), payload: purge_skey });
+        // Late pre-purge skey and pre-purge data must all be rejected!
+        for (i, w) in skeys_pre.into_iter().chain(pre_data.into_iter()).enumerate() {
+            let evs = b.handle_input(2_070 + i as u64, &mut rng_b, RoomInput::WsSignal { from: pid_a.clone(), payload: w });
+            assert!(!evs.iter().any(|e| matches!(e, RoomCommand::EmitMessage { .. })));
+        }
+    }
+
+    #[test]
+    fn dc_open_pushes_keys_and_earlier_counter_skey_backfills_frame0() {
+        let make_verified_without_a_skey = || {
+            let cfg = NamespaceConfig::new("cover-ns/v1").unwrap();
+            let secret = RoomSecret::from_bytes(vec![0x51u8; 32]).unwrap();
+            let mut rng_a = TestRng(101);
+            let mut rng_b = TestRng(202);
+            let pid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+            let pid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+            let mut a = RoomEngine::new(
+                cfg.clone(),
+                secret.clone(),
+                pid_a.clone(),
+                None,
+                IpPrivacy::WsOnly,
+                false,
+                RoomLimits::default(),
+                1_000,
+                &mut rng_a,
+            )
+            .unwrap();
+            let mut b = RoomEngine::new(
+                cfg,
+                secret,
+                pid_b.clone(),
+                None,
+                IpPrivacy::WsOnly,
+                false,
+                RoomLimits::default(),
+                1_000,
+                &mut rng_b,
+            )
+            .unwrap();
+            let hello_a = a
+                .handle_input(
+                    1_001,
+                    &mut rng_a,
+                    RoomInput::RosterUpdate { peers: vec![pid_b.clone()] },
+                )
+                .into_iter()
+                .find_map(|c| match c {
+                    RoomCommand::SendWsSignal { to, payload } if to == pid_b => Some(payload),
+                    _ => None,
+                })
+                .expect("hello_a");
+            let hello_b = b
+                .handle_input(
+                    1_001,
+                    &mut rng_b,
+                    RoomInput::RosterUpdate { peers: vec![pid_a.clone()] },
+                )
+                .into_iter()
+                .find_map(|c| match c {
+                    RoomCommand::SendWsSignal { to, payload } if to == pid_a => Some(payload),
+                    _ => None,
+                })
+                .expect("hello_b");
+            let _ = a.handle_input(
+                1_002,
+                &mut rng_a,
+                RoomInput::WsSignal { from: pid_b.clone(), payload: hello_b },
+            );
+            // Deliver hello_a to b (so b verifies a), holding back a's skey(counter=0) WS message!
+            let _ = b.handle_input(
+                1_002,
+                &mut rng_b,
+                RoomInput::WsSignal { from: pid_a.clone(), payload: hello_a },
+            );
+            assert!(b.peers[&pid_a].verified && b.peers[&pid_a].inbound_skey.is_none());
+
+            // DcOpen immediately pushes current skey(counter=0) over SendDcText only.
+            let dc_open_cmds = a.handle_input(
+                1_010,
+                &mut rng_a,
+                RoomInput::DcOpen { peer_id: pid_b.clone() },
+            );
+            let skey_0_dc = dc_open_cmds
+                .iter()
+                .find_map(|c| match c {
+                    RoomCommand::SendDcText { to, text } if *to == pid_b => Some(text.clone()),
+                    _ => None,
+                })
+                .expect("DcOpen must emit SendDcText carrying skey");
+            assert!(
+                !dc_open_cmds
+                    .iter()
+                    .any(|c| matches!(c, RoomCommand::SendWsSignal { .. })),
+                "DcOpen key push must stay on DC only"
+            );
+            let _ = b.handle_input(
+                1_010,
+                &mut rng_b,
+                RoomInput::DcOpen { peer_id: pid_a.clone() },
+            );
+            let frame0_dc = a
+                .handle_input(
+                    1_020,
+                    &mut rng_a,
+                    RoomInput::SendJson { payload: json!({ "n": 0 }) },
+                )
+                .into_iter()
+                .find_map(|c| match c {
+                    RoomCommand::SendDcText { to, text } if to == pid_b => Some(text),
+                    _ => None,
+                })
+                .expect("frame 0 over DC");
+            let ep_b64 = STANDARD.encode(a.outbound_skey.epoch());
+            let mut req_cmds = Vec::new();
+            a.handle_verified_key_control(
+                &pid_b,
+                json!({ "kind": "key_req", "epoch": ep_b64 }),
+                1_025,
+                &mut rng_a,
+                &mut req_cmds,
+            );
+            let skey_1_dc = req_cmds
+                .into_iter()
+                .find_map(|c| match c {
+                    RoomCommand::SendDcText { to, text } if to == pid_b => Some(text),
+                    _ => None,
+                })
+                .expect("skey(counter=1) over DC");
+            (b, rng_b, pid_a, skey_0_dc, frame0_dc, skey_1_dc)
+        };
+
+        // Order A: frame0 arrives BEFORE skey(1), then skey(0) arrives last.
+        let (mut b, mut rng_b, pid_a, skey_0_dc, frame0_dc, skey_1_dc) =
+            make_verified_without_a_skey();
+        let ev_early = b.handle_input(
+            1_030,
+            &mut rng_b,
+            RoomInput::DcText { from: pid_a.clone(), text: frame0_dc.clone() },
+        );
+        assert!(ev_early.iter().all(|e| !matches!(e, RoomCommand::EmitMessage { .. })));
+        let ev_s1 = b.handle_input(
+            1_031,
+            &mut rng_b,
+            RoomInput::DcText { from: pid_a.clone(), text: skey_1_dc },
+        );
+        assert!(ev_s1.iter().all(|e| !matches!(e, RoomCommand::EmitMessage { .. })));
+        let ev_s0 = b.handle_input(
+            1_032,
+            &mut rng_b,
+            RoomInput::WsSignal { from: pid_a.clone(), payload: skey_0_dc },
+        );
+        assert!(ev_s0.iter().any(|e| match e {
+            RoomCommand::EmitMessage { payload, .. } => payload == &json!({ "n": 0 }),
+            _ => false,
+        }));
+        // Replay of frame 0 must now be rejected.
+        let ev_replay = b.handle_input(
+            1_033,
+            &mut rng_b,
+            RoomInput::DcText { from: pid_a, text: frame0_dc },
+        );
+        assert!(ev_replay.iter().all(|e| !matches!(e, RoomCommand::EmitMessage { .. })));
+
+        // Order B: skey(1) arrives first, then frame0 arrives, then skey(0) arrives last.
+        let (mut b2, mut rng_b2, pid_a2, skey_0_2, frame0_2, skey_1_2) =
+            make_verified_without_a_skey();
+        let _ = b2.handle_input(
+            1_030,
+            &mut rng_b2,
+            RoomInput::DcText { from: pid_a2.clone(), text: skey_1_2 },
+        );
+        let _ = b2.handle_input(
+            1_031,
+            &mut rng_b2,
+            RoomInput::DcText { from: pid_a2.clone(), text: frame0_2 },
+        );
+        let evs2 = b2.handle_input(
+            1_032,
+            &mut rng_b2,
+            RoomInput::WsSignal { from: pid_a2, payload: skey_0_2 },
+        );
+        assert!(evs2.iter().any(|e| match e {
+            RoomCommand::EmitMessage { payload, .. } => payload == &json!({ "n": 0 }),
+            _ => false,
+        }));
     }
 }

@@ -14,6 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::mpsc;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -80,6 +81,9 @@ async fn start_mock_relay(
                                     let _ = ptx.send(json!({ "t": "signal", "from": peer, "payload": pl }).to_string());
                                 }
                             }
+                        }
+                        Some("ping") => {
+                            let _ = tx.send(r#"{"t":"pong"}"#.to_string());
                         }
                         Some("leave") => break,
                         _ => {}
@@ -606,8 +610,38 @@ impl ap2p_rs::RtcBackend for RetrustRtcBackend {
 
     fn set_remote_answer(&self, _peer_id: &str, _remote_sdp: &str) {}
     fn add_ice_candidate(&self, _: &str, _: Option<&str>, _: Option<&str>, _: Option<u32>) {}
-    fn send_text(&self, _peer_id: &str, _text: &str) {}
-    fn send_binary(&self, _peer_id: &str, _data: &[u8]) {}
+    fn send_text(&self, peer_id: &str, text: &str) {
+        let paired = self
+            .hub
+            .lock()
+            .unwrap()
+            .get(&(self.owner.clone(), peer_id.to_string()))
+            .and_then(|e| e.paired.lock().unwrap().clone());
+        if let Some(p) = paired {
+            if !p.closed.load(Ordering::SeqCst) {
+                let _ = p.events.send(ap2p_rs::RtcEvent::DcText {
+                    peer_id: self.owner.clone(),
+                    text: text.to_string(),
+                });
+            }
+        }
+    }
+    fn send_binary(&self, peer_id: &str, data: &[u8]) {
+        let paired = self
+            .hub
+            .lock()
+            .unwrap()
+            .get(&(self.owner.clone(), peer_id.to_string()))
+            .and_then(|e| e.paired.lock().unwrap().clone());
+        if let Some(p) = paired {
+            if !p.closed.load(Ordering::SeqCst) {
+                let _ = p.events.send(ap2p_rs::RtcEvent::DcBinary {
+                    peer_id: self.owner.clone(),
+                    data: data.to_vec(),
+                });
+            }
+        }
+    }
 
     fn close_peer(&self, peer_id: &str) {
         let entry = {
@@ -705,5 +739,236 @@ async fn direct_trust_withdraw_and_regrant_emits_transport_events_both_roles() {
         rx.close().await;
         ry.close().await;
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn silent_relay_wake_probe_and_fifo_events_and_dskey_rotation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (relay_url, server) = start_mock_relay(Arc::new(Mutex::new(None))).await;
+    let target_addr = relay_url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/ws")
+        .to_string();
+
+    // 1) Local TCP forwarder that can silently drop bytes in both directions without closing TCP.
+    let blackhole = Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fwd_port = listener.local_addr().unwrap().port();
+    let fwd_url = format!("ws://127.0.0.1:{fwd_port}/ws");
+    let bh_srv = blackhole.clone();
+    let fwd_sockets: Arc<Mutex<Vec<Arc<tokio::sync::Notify>>>> = Arc::new(Mutex::new(Vec::new()));
+    let fwd_sockets_srv = fwd_sockets.clone();
+    let fwd_task = tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else { break; };
+            let bh = bh_srv.clone();
+            let dst_addr = target_addr.clone();
+            let cut = Arc::new(tokio::sync::Notify::new());
+            fwd_sockets_srv.lock().unwrap().push(cut.clone());
+            tokio::spawn(async move {
+                let Ok(upstream) = tokio::net::TcpStream::connect(&dst_addr).await else { return; };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut ur, mut uw) = upstream.into_split();
+                let bh1 = bh.clone();
+                let c1 = cut.clone();
+                let mut t1 = tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        tokio::select! {
+                            _ = c1.notified() => break,
+                            res = cr.read(&mut buf) => {
+                                let Ok(n) = res else { break; };
+                                if n == 0 { break; }
+                                if bh1.load(Ordering::Acquire) { continue; }
+                                if uw.write_all(&buf[..n]).await.is_err() { break; }
+                            }
+                        }
+                    }
+                });
+                let bh2 = bh.clone();
+                let c2 = cut.clone();
+                let mut t2 = tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        tokio::select! {
+                            _ = c2.notified() => break,
+                            res = ur.read(&mut buf) => {
+                                let Ok(n) = res else { break; };
+                                if n == 0 { break; }
+                                if bh2.load(Ordering::Acquire) { continue; }
+                                if cw.write_all(&buf[..n]).await.is_err() { break; }
+                            }
+                        }
+                    }
+                });
+                tokio::select! {
+                    _ = &mut t1 => t2.abort(),
+                    _ = &mut t2 => t1.abort(),
+                }
+            });
+        }
+    });
+
+    let cfg = NamespaceConfig::new("org.example.rs-v014/v1").unwrap();
+    let sec = RoomSecret::from_bytes(vec![0x88; 32]).unwrap();
+    let mut oa = RoomOptions::new(&fwd_url, cfg.clone(), sec.clone());
+    oa.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    oa.wake_probe_timeout = Duration::from_millis(250);
+    oa.ping_timeout = Duration::from_millis(500);
+    let mut ob = RoomOptions::new(&relay_url, cfg.clone(), sec.clone());
+    ob.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    let (ra, mut ea) = Room::connect(oa).await.unwrap();
+    let (rb, mut eb) = Room::connect(ob).await.unwrap();
+    let b_pid = rb.peer_id().to_string();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(3),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &b_pid)),
+    ).await.is_ok());
+
+    // Enter silent blackhole (sockets stay open!).
+    // 1a) Passive ping-timeout detection WITHOUT wake() (ping_timeout=500ms => ping_interval=1s).
+    blackhole.store(true, Ordering::Release);
+    let t_passive = std::time::Instant::now();
+    let saw_passive = tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::ConnectionStatus(RoomConnectionStatus::Reconnecting { .. }))),
+    ).await;
+    assert!(saw_passive.is_ok(), "passive ping watchdog must detect silent blackholed relay");
+    assert!(t_passive.elapsed() < Duration::from_secs(3));
+    blackhole.store(false, Ordering::Release);
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::ConnectionStatus(RoomConnectionStatus::Joined { .. }))),
+    ).await.is_ok());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &b_pid)),
+    ).await.is_ok());
+
+    // 1b) Active wake() probe detects silent blackhole even faster (< 2s).
+    blackhole.store(true, Ordering::Release);
+    let t0 = std::time::Instant::now();
+    ra.wake().await.unwrap();
+    let saw_reconn = tokio::time::timeout(
+        Duration::from_secs(3),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::ConnectionStatus(RoomConnectionStatus::Reconnecting { .. }))),
+    ).await;
+    assert!(saw_reconn.is_ok(), "wake() must detect silent blackholed relay");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Resume forwarding and verify A rejoins and delivers a message to B.
+    blackhole.store(false, Ordering::Release);
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::ConnectionStatus(RoomConnectionStatus::Joined { .. }))),
+    ).await.is_ok());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &b_pid)),
+    ).await.is_ok());
+    ra.send_json_to(&b_pid, json!({ "after": "wake" })).await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut eb, |e| matches!(e, RoomEvent::Message { payload, .. } if payload["after"] == "wake")),
+    ).await.is_ok());
+
+    ra.close().await;
+    rb.close().await;
+
+    // 2) Slow consumer FIFO causal ordering: msg1 & msg2 must precede peerLeft, which precedes visit 2 & msg3.
+    let sec2 = RoomSecret::from_bytes(vec![0x89; 32]).unwrap();
+    let fixed_b = "000000000000000000000000000000b1";
+    let mut oa2 = RoomOptions::new(&relay_url, cfg.clone(), sec2.clone());
+    oa2.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    let (ra2, mut ea2) = Room::connect(oa2).await.unwrap();
+    let a2_pid = ra2.peer_id().to_string();
+    let mut ob = RoomOptions::new(&fwd_url, cfg.clone(), sec2.clone());
+    ob.peer_id = Some(fixed_b.to_string());
+    ob.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    let (rb_reconn, mut eb_reconn) = Room::connect(ob).await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut eb_reconn, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &a2_pid)),
+    ).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rb_reconn.send_json(json!({ "seq": 1 })).unwrap();
+    rb_reconn.send_json(json!({ "seq": 2 })).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for n in fwd_sockets.lock().unwrap().drain(..) {
+        n.notify_waiters();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rb_reconn.wake().await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut eb_reconn, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &a2_pid)),
+    ).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rb_reconn.send_json(json!({ "seq": 3 })).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut seq = Vec::new();
+    while let Ok(ev) = ea2.try_recv() {
+        match ev {
+            RoomEvent::PeerVerified { peer_id, .. } if peer_id == fixed_b => seq.push("V"),
+            RoomEvent::PeerLeft { peer_id } if peer_id == fixed_b => seq.push("L"),
+            RoomEvent::Message { payload, .. } => match payload["seq"].as_i64() {
+                Some(1) => seq.push("M1"),
+                Some(2) => seq.push("M2"),
+                Some(3) => seq.push("M3"),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert_eq!(seq, vec!["V", "M1", "M2", "L", "V", "M3"]);
+    ra2.close().await;
+    rb_reconn.close().await;
+    fwd_task.abort();
+
+    // 3) dskey rotation over DataChannel with skey_rotate_frames = 2 delivers 8/8 unicast frames.
+    let sec3 = RoomSecret::from_bytes(vec![0x8A; 32]).unwrap();
+    let hub = Arc::new(Mutex::new(HashMap::new()));
+    let mut oa3 = RoomOptions::new(&relay_url, cfg.clone(), sec3.clone());
+    oa3.peer_id = Some("000000000000000000000000000000a3".to_string());
+    oa3.ip_privacy = ap2p_rs::IpPrivacy::TrustedDirect;
+    oa3.limits.skey_rotate_frames = 2;
+    oa3.rtc = Some(Arc::new(RetrustRtcBackend { owner: "000000000000000000000000000000a3".to_string(), hub: hub.clone() }));
+    oa3.allows_direct = Some(Arc::new(|_, _| true));
+    let mut ob3 = RoomOptions::new(&relay_url, cfg.clone(), sec3.clone());
+    ob3.peer_id = Some("000000000000000000000000000000b3".to_string());
+    ob3.ip_privacy = ap2p_rs::IpPrivacy::TrustedDirect;
+    ob3.limits.skey_rotate_frames = 2;
+    ob3.rtc = Some(Arc::new(RetrustRtcBackend { owner: "000000000000000000000000000000b3".to_string(), hub }));
+    ob3.allows_direct = Some(Arc::new(|_, _| true));
+    let (ra3, mut ea3) = Room::connect(oa3).await.unwrap();
+    let (rb3, mut eb3) = Room::connect(ob3).await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(3),
+        recv_until(&mut ea3, |e| matches!(e, RoomEvent::PeerTransportChanged { transport: PeerTransport::DirectRtc, .. })),
+    ).await.is_ok());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(3),
+        recv_until(&mut eb3, |e| matches!(e, RoomEvent::PeerTransportChanged { transport: PeerTransport::DirectRtc, .. })),
+    ).await.is_ok());
+    for i in 0..8u8 {
+        ra3.send_binary_to("000000000000000000000000000000b3", vec![i; 10]).await.unwrap();
+    }
+    let mut got = 0usize;
+    while got < 8 {
+        let ev = tokio::time::timeout(
+            Duration::from_secs(3),
+            recv_until(&mut eb3, |e| matches!(e, RoomEvent::Binary { .. })),
+        ).await;
+        if let Ok(RoomEvent::Binary { data, .. }) = ev {
+            assert_eq!(data, vec![got as u8; 10]);
+            got += 1;
+        } else {
+            break;
+        }
+    }
+    assert_eq!(got, 8);
+    ra3.close().await;
+    rb3.close().await;
     server.abort();
 }

@@ -315,7 +315,9 @@ impl RtcBackend for TcpDcBackend {
     fn close_peer(&self, _peer_id: &str) {
         let mut st = self.state.lock().expect("lock");
         st.closed = true;
-        st.stream.take();
+        if let Some(s) = st.stream.take() {
+            let _ = s.shutdown(std::net::Shutdown::Write);
+        }
     }
 }
 
@@ -466,6 +468,12 @@ async fn main() {
             "dc_binary_frames": bf,
         });
         fs::write(&out_file, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+        let wait_end = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(wait_end, events.recv()).await {
+            if matches!(ev, RoomEvent::PeerLeft { .. } | RoomEvent::WsClosed) {
+                break;
+            }
+        }
         room.close().await;
     } else if role == "receiver" {
         let mut peer_fp = None;
@@ -572,6 +580,12 @@ async fn main() {
             "dc_binary_frames": bf,
         });
         fs::write(&out_file, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+        let wait_end = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(wait_end, events.recv()).await {
+            if matches!(ev, RoomEvent::PeerLeft { .. } | RoomEvent::WsClosed) {
+                break;
+            }
+        }
         room.close().await;
     } else {
         panic!("unknown role {role}");

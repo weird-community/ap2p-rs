@@ -210,6 +210,10 @@ pub struct RoomOptions {
     pub auto_reconnect: bool,
     /// Maximum delay between reconnect attempts.
     pub max_reconnect_delay: Duration,
+    /// Maximum time to wait for any inbound frame after a periodic ping before reconnecting.
+    pub ping_timeout: Duration,
+    /// Maximum time to wait for any inbound frame after a `wake()` probe before replacing the socket.
+    pub wake_probe_timeout: Duration,
 }
 
 impl RoomOptions {
@@ -234,6 +238,8 @@ impl RoomOptions {
             pinned_roots: Vec::new(),
             auto_reconnect: true,
             max_reconnect_delay: Duration::from_secs(30),
+            ping_timeout: Duration::from_secs(12),
+            wake_probe_timeout: Duration::from_millis(3_500),
         }
     }
 
@@ -262,6 +268,8 @@ impl RoomOptions {
             pinned_roots: Vec::new(),
             auto_reconnect: true,
             max_reconnect_delay: Duration::from_secs(30),
+            ping_timeout: Duration::from_secs(12),
+            wake_probe_timeout: Duration::from_millis(3_500),
         }
     }
 
@@ -444,7 +452,7 @@ enum CtrlMsg {
 
 enum WsOut {
     Text(String),
-    Close,
+    Close(Option<oneshot::Sender<()>>),
 }
 
 enum WsIn {
@@ -558,6 +566,12 @@ fn spawn_endpoint(
             return;
         }
 
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
         let writer = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
                 match msg {
@@ -566,14 +580,18 @@ fn spawn_endpoint(
                             break;
                         }
                     }
-                    WsOut::Close => {
+                    WsOut::Close(ack) => {
                         let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
                         let _ = ws_sink.close().await;
+                        if let Some(done_tx) = ack {
+                            let _ = done_tx.send(());
+                        }
                         break;
                     }
                 }
             }
         });
+        let _writer_guard = AbortOnDrop(writer.abort_handle());
 
         while let Some(item) = ws_stream.next().await {
             match item {
@@ -586,7 +604,7 @@ fn spawn_endpoint(
                 _ => {}
             }
         }
-        writer.abort();
+        drop(_writer_guard);
         let _ = ws_in_tx.send(WsIn::Closed { idx, gen }).await;
     })
 }
@@ -700,6 +718,8 @@ impl Room {
         let total_endpoints = endpoints.len();
         let auto_reconnect = opts.auto_reconnect;
         let max_reconnect_delay = opts.max_reconnect_delay;
+        let ping_timeout = opts.ping_timeout.max(Duration::from_millis(200));
+        let wake_probe_timeout = opts.wake_probe_timeout.max(Duration::from_millis(100));
         let endpoints_bg = endpoints.clone();
         let next_gen = Arc::new(AtomicU64::new(1));
 
@@ -823,7 +843,9 @@ impl Room {
             let mut engine = engine;
             let mut rng = OsRng;
             let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
-            let mut ping = tokio::time::interval(Duration::from_secs(20));
+            let ping_interval = Duration::from_secs(20).min(ping_timeout.saturating_mul(2));
+            let mut ping = tokio::time::interval(ping_interval);
+            ping.reset();
             #[derive(Default)]
             struct ActiveRtcPeers {
                 active: HashSet<String>,
@@ -865,6 +887,8 @@ impl Room {
             let mut reconnect_attempts: HashMap<usize, u32> = HashMap::new();
             let mut fatal_endpoints: HashSet<usize> = HashSet::new();
             let mut connecting_endpoints: HashSet<usize> = HashSet::new();
+            let mut ping_deadlines: HashMap<usize, (u64, tokio::time::Instant, bool)> =
+                HashMap::new();
             // Mark any initial endpoints that are still settling as connecting.
             for &idx in &pending_initial_eps {
                 if !open_sinks.contains_key(&idx) && endpoint_tasks.contains_key(&idx) {
@@ -1055,6 +1079,12 @@ impl Room {
                         let _ = ws_sink.close().await;
                         return;
                     }
+                    struct AbortOnDrop(tokio::task::AbortHandle);
+                    impl Drop for AbortOnDrop {
+                        fn drop(&mut self) {
+                            self.0.abort();
+                        }
+                    }
                     let writer = tokio::spawn(async move {
                         while let Some(msg) = out_rx.recv().await {
                             match msg {
@@ -1063,14 +1093,18 @@ impl Room {
                                         break;
                                     }
                                 }
-                                WsOut::Close => {
+                                WsOut::Close(ack) => {
                                     let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
                                     let _ = ws_sink.close().await;
+                                    if let Some(done_tx) = ack {
+                                        let _ = done_tx.send(());
+                                    }
                                     break;
                                 }
                             }
                         }
                     });
+                    let _writer_guard = AbortOnDrop(writer.abort_handle());
                     while let Some(item) = ws_stream.next().await {
                         match item {
                             Ok(Message::Text(text)) => {
@@ -1082,7 +1116,7 @@ impl Room {
                             _ => {}
                         }
                     }
-                    writer.abort();
+                    drop(_writer_guard);
                     let _ = tx.send(WsIn::Closed { idx, gen }).await;
                 });
                 reconnect_tasks.insert(idx, handle);
@@ -1481,6 +1515,8 @@ impl Room {
                 room_id_bg: &str,
                 ws_in_tx_bg: &mpsc::Sender<WsIn>,
                 reconnect_tasks: &mut HashMap<usize, tokio::task::JoinHandle<()>>,
+                endpoint_tasks: &mut HashMap<usize, tokio::task::JoinHandle<()>>,
+                ping_deadlines: &mut HashMap<usize, (u64, tokio::time::Instant, bool)>,
                 reconnect_attempts: &mut HashMap<usize, u32>,
                 fatal_endpoints: &mut HashSet<usize>,
                 connecting_endpoints: &mut HashSet<usize>,
@@ -1489,13 +1525,18 @@ impl Room {
                     WsIn::Opened { idx, gen, tx } => {
                         pending_initial_eps.remove(&idx);
                         if socket_gens.get(&idx).copied() != Some(gen) {
-                            let _ = tx.try_send(WsOut::Close);
+                            let _ = tx.try_send(WsOut::Close(None));
                             return true;
                         }
                         connecting_endpoints.remove(&idx);
-                        reconnect_tasks.remove(&idx);
+                        if let Some(h) = reconnect_tasks.remove(&idx) {
+                            if let Some(old) = endpoint_tasks.insert(idx, h) {
+                                old.abort();
+                            }
+                        }
+                        ping_deadlines.remove(&idx);
                         if fatal_endpoints.contains(&idx) || closing_bg.load(Ordering::Acquire) {
-                            let _ = tx.try_send(WsOut::Close);
+                            let _ = tx.try_send(WsOut::Close(None));
                             return true;
                         }
                         open_sinks.insert(idx, (gen, tx));
@@ -1515,6 +1556,7 @@ impl Room {
                         }
                         connecting_endpoints.remove(&idx);
                         reconnect_tasks.remove(&idx);
+                        ping_deadlines.remove(&idx);
                         if auto_reconnect && !fatal_endpoints.contains(&idx) {
                             schedule_reconnect(
                                 idx,
@@ -1565,6 +1607,7 @@ impl Room {
                         }
                         open_sinks.remove(&idx);
                         socket_opened_at.remove(&idx);
+                        ping_deadlines.remove(&idx);
                         if endpoint_rosters.remove(&idx).is_some() {
                             let peers = union_rosters(endpoint_rosters, self_pid);
                             let cmds = engine.handle_input(
@@ -1645,7 +1688,25 @@ impl Room {
                         let Ok(val) = serde_json::from_str::<Value>(&text) else {
                             return true;
                         };
-                        match val.get("t").and_then(Value::as_str) {
+                        let kind = val
+                            .get("t")
+                            .or_else(|| val.get("type"))
+                            .and_then(Value::as_str);
+                        let is_rate_limited_err = kind == Some("error")
+                            && matches!(
+                                val.get("code").and_then(Value::as_str),
+                                Some("rate-limited" | "app-rate-limited")
+                            );
+                        if ping_deadlines
+                            .get(&idx)
+                            .is_some_and(|(g, _, is_wake)| *g == gen && (!*is_wake || kind == Some("pong") || is_rate_limited_err))
+                        {
+                            ping_deadlines.remove(&idx);
+                        }
+                        match kind {
+                            Some("pong") => {
+                                reconnect_attempts.insert(idx, 0);
+                            }
                             Some("error") => {
                                 let code = val
                                     .get("code")
@@ -1909,6 +1970,7 @@ impl Room {
             }
 
             let mut close_done: Option<oneshot::Sender<()>> = None;
+            let mut close_acks: Vec<oneshot::Receiver<()>> = Vec::new();
             let mut running = true;
             let mut ws_closed_emitted = false;
             for ev in buffered_events {
@@ -1947,6 +2009,8 @@ impl Room {
                     &room_id_bg,
                     &ws_in_tx_bg,
                     &mut reconnect_tasks,
+                    &mut endpoint_tasks,
+                    &mut ping_deadlines,
                     &mut reconnect_attempts,
                     &mut fatal_endpoints,
                     &mut connecting_endpoints,
@@ -1958,8 +2022,220 @@ impl Room {
                 }
             }
 
+            fn arm_ping_deadline(
+                ping_deadlines: &mut HashMap<usize, (u64, tokio::time::Instant, bool)>,
+                idx: usize,
+                gen: u64,
+                timeout: Duration,
+                is_wake_probe: bool,
+            ) {
+                let new_deadline = tokio::time::Instant::now() + timeout;
+                match ping_deadlines.get_mut(&idx) {
+                    Some((cur_gen, cur_deadline, cur_wake)) if *cur_gen == gen => {
+                        if is_wake_probe {
+                            *cur_wake = true;
+                        }
+                        if new_deadline < *cur_deadline {
+                            *cur_deadline = new_deadline;
+                        }
+                    }
+                    _ => {
+                        ping_deadlines.insert(idx, (gen, new_deadline, is_wake_probe));
+                    }
+                }
+            }
+
             while running {
+                let next_ping_deadline = ping_deadlines
+                    .values()
+                    .map(|(_, d, _)| *d)
+                    .min();
+                let ping_watchdog = async {
+                    match next_ping_deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
+                    _ = ping_watchdog => {
+                        let mut queued_ws = Vec::new();
+                        while let Ok(ev) = ws_in_rx.try_recv() {
+                            queued_ws.push(ev);
+                        }
+                        if !queued_ws.is_empty() {
+                            let mut still_running = true;
+                            for ev in queued_ws {
+                                if !handle_ws_in(
+                                    ev,
+                                    &mut open_sinks,
+                                    &mut endpoint_rosters,
+                                    &mut pending_initial_eps,
+                                    &self_pid_bg,
+                                    &mut engine,
+                                    &mut rng,
+                                    &rtc,
+                                    &rtc_tx,
+                                    &evt_tx,
+                                    &close_bg,
+                                    &closing_bg,
+                                    &verified_bg,
+                                    &delegations_bg,
+                                    &peer_keys_bg,
+                                    &peer_fps_bg,
+                                    &peer_transports_bg,
+                                    &self_del_revoked_bg,
+                                    &revocations,
+                                    &mut last_rev_gen,
+                                    &cfg_for_rev,
+                                    &mut active_rtc_peers,
+                                    &allows_direct,
+                                    &mut ws_closed_emitted,
+                                    auto_reconnect,
+                                    max_reconnect_delay,
+                                    total_endpoints,
+                                    &endpoints_bg,
+                                    &mut socket_gens,
+                                    &mut socket_opened_at,
+                                    &next_gen,
+                                    &room_id_bg,
+                                    &ws_in_tx_bg,
+                                    &mut reconnect_tasks,
+                                    &mut endpoint_tasks,
+                                    &mut ping_deadlines,
+                                    &mut reconnect_attempts,
+                                    &mut fatal_endpoints,
+                                    &mut connecting_endpoints,
+                                ).await {
+                                    still_running = false;
+                                    break;
+                                }
+                            }
+                            if !still_running {
+                                break;
+                            }
+                        }
+                        let now_inst = tokio::time::Instant::now();
+                        let expired: Vec<(usize, u64, bool)> = ping_deadlines
+                            .iter()
+                            .filter_map(|(&idx, &(gen, deadline, is_wake))| {
+                                if now_inst >= deadline {
+                                    Some((idx, gen, is_wake))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        for (idx, gen, is_wake) in expired {
+                            ping_deadlines.remove(&idx);
+                            if open_sinks.get(&idx).is_none_or(|(cg, _)| *cg != gen) {
+                                continue;
+                            }
+                            open_sinks.remove(&idx);
+                            socket_opened_at.remove(&idx);
+                            if let Some(t) = endpoint_tasks.remove(&idx) {
+                                t.abort();
+                            }
+                            if endpoint_rosters.remove(&idx).is_some() {
+                                let peers = union_rosters(&endpoint_rosters, &self_pid_bg);
+                                let cmds = engine.handle_input(
+                                    now_ms(),
+                                    &mut rng,
+                                    RoomInput::RosterUpdate { peers },
+                                );
+                                if !dispatch(
+                                    cmds,
+                                    &open_sinks,
+                                    &endpoint_rosters,
+                                    &rtc,
+                                    &rtc_tx,
+                                    &evt_tx,
+                                    &close_bg,
+                                    &closing_bg,
+                                    &verified_bg,
+                                    &delegations_bg,
+                                    &peer_keys_bg,
+                                    &peer_fps_bg,
+                                    &peer_transports_bg,
+                                    &self_del_revoked_bg,
+                                    &revocations,
+                                    &mut last_rev_gen,
+                                    &cfg_for_rev,
+                                    &mut active_rtc_peers,
+                                    &mut engine,
+                                )
+                                .await
+                                {
+                                    running = false;
+                                    break;
+                                }
+                            }
+                            if is_wake && !fatal_endpoints.contains(&idx) {
+                                if let Some(t) = reconnect_tasks.remove(&idx) {
+                                    t.abort();
+                                }
+                                pending_initial_eps.remove(&idx);
+                                connecting_endpoints.remove(&idx);
+                                reconnect_attempts.insert(idx, 0);
+                                if open_sinks.is_empty() {
+                                    let _ = evt_tx.try_send(RoomEvent::ConnectionStatus(
+                                        RoomConnectionStatus::Reconnecting { attempt: 1 },
+                                    ));
+                                }
+                                if let Some(ep) = endpoints_bg.get(idx).cloned() {
+                                    let ngen = next_gen.fetch_add(1, Ordering::Relaxed);
+                                    socket_gens.insert(idx, ngen);
+                                    connecting_endpoints.insert(idx);
+                                    endpoint_tasks.insert(
+                                        idx,
+                                        spawn_endpoint(
+                                            idx,
+                                            ngen,
+                                            ep,
+                                            room_id_bg.clone(),
+                                            self_pid_bg.clone(),
+                                            ws_in_tx_bg.clone(),
+                                        ),
+                                    );
+                                }
+                            } else if auto_reconnect && !fatal_endpoints.contains(&idx) {
+                                schedule_reconnect(
+                                    idx,
+                                    auto_reconnect,
+                                    max_reconnect_delay,
+                                    &fatal_endpoints,
+                                    &open_sinks,
+                                    &connecting_endpoints,
+                                    &mut reconnect_tasks,
+                                    &mut reconnect_attempts,
+                                    &endpoints_bg,
+                                    &mut socket_gens,
+                                    &next_gen,
+                                    &room_id_bg,
+                                    &self_pid_bg,
+                                    &ws_in_tx_bg,
+                                    &evt_tx,
+                                );
+                            } else if open_sinks.is_empty()
+                                && pending_initial_eps.is_empty()
+                                && reconnect_tasks.is_empty()
+                                && connecting_endpoints.is_empty()
+                                && !ws_closed_emitted
+                            {
+                                ws_closed_emitted = true;
+                                let reason = if fatal_endpoints.is_empty() {
+                                    "ws_closed"
+                                } else {
+                                    "relay_rejected"
+                                };
+                                let _ = evt_tx.try_send(RoomEvent::ConnectionStatus(
+                                    RoomConnectionStatus::Closed {
+                                        reason: reason.to_string(),
+                                    },
+                                ));
+                                let _ = evt_tx.try_send(RoomEvent::WsClosed);
+                            }
+                        }
+                    }
                     Some((pc_gen, rtc_ev)) = rtc_rx.recv() => {
                         let ev_pid = match &rtc_ev {
                             RtcEvent::LocalOffer { peer_id, .. }
@@ -1991,7 +2267,7 @@ impl Room {
                         let cmds = engine.handle_input(now_ms(), &mut rng, input);
                         if !dispatch(cmds, &open_sinks, &endpoint_rosters, &rtc, &rtc_tx, &evt_tx, &close_bg, &closing_bg, &verified_bg, &delegations_bg, &peer_keys_bg, &peer_fps_bg, &peer_transports_bg, &self_del_revoked_bg, &revocations, &mut last_rev_gen, &cfg_for_rev, &mut active_rtc_peers, &mut engine).await {
                             for (_, tx) in open_sinks.values() {
-                                let _ = tx.try_send(WsOut::Close);
+                                let _ = tx.try_send(WsOut::Close(None));
                             }
                             break;
                         }
@@ -2039,6 +2315,8 @@ impl Room {
                                     &room_id_bg,
                                     &ws_in_tx_bg,
                                     &mut reconnect_tasks,
+                                    &mut endpoint_tasks,
+                                    &mut ping_deadlines,
                                     &mut reconnect_attempts,
                                     &mut fatal_endpoints,
                                     &mut connecting_endpoints,
@@ -2121,7 +2399,7 @@ impl Room {
                                 let mut had_fatal_roster = false;
                                 for idx in &was_fatal {
                                     if let Some((_, sink)) = open_sinks.remove(idx) {
-                                        let _ = sink.try_send(WsOut::Close);
+                                        let _ = sink.try_send(WsOut::Close(None));
                                     }
                                     socket_opened_at.remove(idx);
                                     if endpoint_rosters.remove(idx).is_some() {
@@ -2136,11 +2414,18 @@ impl Room {
                                         break;
                                     }
                                 }
-                                for (&idx, (_, sink)) in &open_sinks {
+                                for (&idx, (gen, sink)) in &open_sinks {
                                     if socket_opened_at.get(&idx).is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
                                         reconnect_attempts.insert(idx, 0);
                                     }
-                                    let _ = sink.try_send(WsOut::Text(r#"{"t":"ping"}"#.to_string()));
+                                    match sink.try_send(WsOut::Text(r#"{"t":"ping"}"#.to_string())) {
+                                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
+                                            arm_ping_deadline(&mut ping_deadlines, idx, *gen, wake_probe_timeout, true);
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            arm_ping_deadline(&mut ping_deadlines, idx, *gen, Duration::ZERO, true);
+                                        }
+                                    }
                                 }
                                 for idx in 0..total_endpoints {
                                     if !open_sinks.contains_key(&idx) {
@@ -2238,14 +2523,20 @@ impl Room {
                             }
                             Some(CtrlMsg::Close(done)) => {
                                 for (_, tx) in open_sinks.values() {
-                                    let _ = tx.try_send(WsOut::Close);
+                                    let (ack_tx, ack_rx) = oneshot::channel();
+                                    if tx.try_send(WsOut::Close(Some(ack_tx))).is_ok() {
+                                        close_acks.push(ack_rx);
+                                    }
                                 }
                                 close_done = Some(done);
                                 break;
                             }
                             None => {
                                 for (_, tx) in open_sinks.values() {
-                                    let _ = tx.try_send(WsOut::Close);
+                                    let (ack_tx, ack_rx) = oneshot::channel();
+                                    if tx.try_send(WsOut::Close(Some(ack_tx))).is_ok() {
+                                        close_acks.push(ack_rx);
+                                    }
                                 }
                                 break;
                             }
@@ -2280,13 +2571,27 @@ impl Room {
                         }
                     }
                     _ = ping.tick() => {
-                        for (&idx, (_, tx)) in &open_sinks {
+                        for (&idx, (gen, tx)) in &open_sinks {
                             if socket_opened_at.get(&idx).is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
                                 reconnect_attempts.insert(idx, 0);
                             }
-                            let _ = tx.try_send(WsOut::Text(r#"{"t":"ping"}"#.to_string()));
+                            match tx.try_send(WsOut::Text(r#"{"t":"ping"}"#.to_string())) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
+                                    arm_ping_deadline(&mut ping_deadlines, idx, *gen, ping_timeout, false);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    arm_ping_deadline(&mut ping_deadlines, idx, *gen, Duration::ZERO, false);
+                                }
+                            }
                         }
                     }
+                }
+            }
+
+            if !close_acks.is_empty() {
+                let flush_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                for rx in close_acks {
+                    let _ = tokio::time::timeout_at(flush_deadline, rx).await;
                 }
             }
 
