@@ -450,6 +450,415 @@ enum CtrlMsg {
     Close(oneshot::Sender<()>),
 }
 
+const PACE_PING_STRIDE: u64 = 32_768;
+const PACE_WINDOW_MAX: u64 = 65_536;
+
+struct WsPacerInner {
+    pong_supported: bool,
+    pong_grace_checked: bool,
+    wake_ping_written: bool,
+    rl_waiting: bool,
+    rl_probe_sent: bool,
+    rl_probe_at: Option<Instant>,
+    total_data_written: u64,
+    acked_data_bytes: u64,
+    last_ping_target: u64,
+    pending_pings: std::collections::VecDeque<(u64, bool)>,
+    pending_wake_ping: bool,
+    pending_period_ping: bool,
+    last_data_write_ns: u64,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct WsPingState {
+    inner: Arc<Mutex<WsPacerInner>>,
+    notify: Arc<Notify>,
+}
+
+impl WsPingState {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(WsPacerInner {
+                pong_supported: false,
+                pong_grace_checked: false,
+                wake_ping_written: false,
+                rl_waiting: false,
+                rl_probe_sent: false,
+                rl_probe_at: None,
+                total_data_written: 0,
+                acked_data_bytes: 0,
+                last_ping_target: 0,
+                pending_pings: std::collections::VecDeque::new(),
+                pending_wake_ping: false,
+                pending_period_ping: false,
+                last_data_write_ns: 0,
+                closed: false,
+            })),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn push_pending_ping(g: &mut WsPacerInner, target: u64, is_wake: bool) {
+        if g.pending_pings.len() >= 128 {
+            g.pending_pings.pop_front();
+        }
+        g.pending_pings.push_back((target, is_wake));
+        g.last_ping_target = target;
+    }
+
+    fn send_ping(&self, is_wake: bool) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return false;
+        }
+        if is_wake {
+            g.pending_wake_ping = true;
+        } else {
+            g.pending_period_ping = true;
+        }
+        drop(g);
+        self.notify.notify_one();
+        true
+    }
+
+    fn on_pong(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let was_pong = g.pong_supported;
+        g.pong_supported = true;
+        if !was_pong && g.pong_grace_checked {
+            g.pending_pings.clear();
+            g.acked_data_bytes = g.total_data_written;
+            g.last_ping_target = g.total_data_written;
+        }
+        let satisfied_wake = if g.rl_waiting {
+            let sat = g.wake_ping_written || g.rl_probe_sent;
+            g.wake_ping_written = false;
+            if g.rl_probe_sent {
+                g.rl_waiting = false;
+                g.rl_probe_sent = false;
+                g.rl_probe_at = None;
+                g.pending_pings.clear();
+                g.acked_data_bytes = g.total_data_written;
+                g.last_ping_target = g.total_data_written;
+            }
+            sat
+        } else {
+            let sat = if let Some((target, is_wake)) = g.pending_pings.pop_front() {
+                g.acked_data_bytes = g.acked_data_bytes.max(target);
+                is_wake || g.wake_ping_written
+            } else {
+                g.acked_data_bytes = g.total_data_written;
+                true
+            };
+            g.wake_ping_written = false;
+            sat
+        };
+        drop(g);
+        self.notify.notify_one();
+        satisfied_wake
+    }
+
+    fn on_rate_limited(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pong_supported = true;
+        g.pending_pings.clear();
+        g.acked_data_bytes = g.total_data_written;
+        g.last_ping_target = g.total_data_written;
+        if !g.rl_waiting {
+            g.rl_waiting = true;
+            g.rl_probe_sent = false;
+            g.rl_probe_at = Some(Instant::now() + Duration::from_millis(250));
+        }
+        drop(g);
+        self.notify.notify_one();
+    }
+
+    fn progress_snapshot(&self) -> (bool, u64) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.pong_supported {
+            (true, g.acked_data_bytes)
+        } else {
+            (false, g.last_data_write_ns)
+        }
+    }
+}
+
+fn mono_ns() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    (START.get_or_init(Instant::now).elapsed().as_nanos() as u64).saturating_add(1)
+}
+
+async fn run_ws_io(
+    idx: usize,
+    gen: u64,
+    ep: RoomEndpoint,
+    room_id: String,
+    peer_id: String,
+    ws_in_tx: mpsc::Sender<WsIn>,
+) {
+    let ws = match ws_connect(
+        &ep.ws_url,
+        ep.host_header.as_deref(),
+        ep.origin_header.as_deref(),
+        ep.proxy.as_ref(),
+    )
+    .await
+    {
+        Ok(w) => w,
+        Err(err) => {
+            let _ = ws_in_tx.send(WsIn::Failed { idx, gen, err }).await;
+            return;
+        }
+    };
+    let (mut ws_sink, mut ws_stream) = ws.split();
+    let join_frame = json!({
+        "t": "join",
+        "room": room_id,
+        "peer": peer_id,
+    });
+    if let Err(e) = ws_sink.send(Message::Text(join_frame.to_string())).await {
+        let _ = ws_in_tx
+            .send(WsIn::Failed {
+                idx,
+                gen,
+                err: io::Error::other(format!("ws join send failed: {e}")),
+            })
+            .await;
+        return;
+    }
+    let (out_tx, mut out_rx) = mpsc::channel::<WsOut>(4096);
+    let ping_state = WsPingState::new();
+    // Initial capability probe (does not arm ping_deadlines).
+    {
+        let mut g = ping_state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        WsPingState::push_pending_ping(&mut g, 0, false);
+    }
+    if ws_sink.send(Message::Text(r#"{"t":"ping"}"#.to_string())).await.is_err() {
+        let _ = ws_in_tx
+            .send(WsIn::Failed {
+                idx,
+                gen,
+                err: io::Error::other("ws initial ping failed"),
+            })
+            .await;
+        return;
+    }
+    let pacer_writer = ping_state.clone();
+    if ws_in_tx
+        .send(WsIn::Opened {
+            idx,
+            gen,
+            tx: out_tx,
+            ping: ping_state,
+        })
+        .await
+        .is_err()
+    {
+        let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
+        let _ = ws_sink.close().await;
+        return;
+    }
+
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let writer = tokio::spawn(async move {
+        let mut pending_data: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut pending_close: Option<Option<oneshot::Sender<()>>> = None;
+        loop {
+            // 1) Priority pings and rate-limit recovery probes always go out immediately.
+            let (send_ping_is_wake, rl_deadline) = {
+                let mut g = pacer_writer.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if g.pending_wake_ping {
+                    g.pending_wake_ping = false;
+                    if g.rl_waiting {
+                        g.rl_probe_sent = true;
+                        g.wake_ping_written = true;
+                    } else {
+                        let t = g.total_data_written;
+                        WsPingState::push_pending_ping(&mut g, t, true);
+                        g.wake_ping_written = true;
+                    }
+                    (Some(true), g.rl_probe_at)
+                } else if g.pending_period_ping {
+                    g.pending_period_ping = false;
+                    if g.rl_waiting {
+                        g.rl_probe_sent = true;
+                    } else {
+                        let t = g.total_data_written;
+                        WsPingState::push_pending_ping(&mut g, t, false);
+                    }
+                    (Some(false), g.rl_probe_at)
+                } else if g.rl_waiting && g.rl_probe_at.is_some_and(|at| now >= at) {
+                    g.rl_probe_sent = true;
+                    g.rl_probe_at = Some(now + Duration::from_millis(500));
+                    (Some(false), g.rl_probe_at)
+                } else {
+                    (None, if g.rl_waiting { g.rl_probe_at } else { None })
+                }
+            };
+            if send_ping_is_wake.is_some() {
+                if ws_sink.send(Message::Text(r#"{"t":"ping"}"#.to_string())).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            // 2) Graceful close drains if requested.
+            if let Some(ack) = pending_close.take() {
+                let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
+                let _ = ws_sink.close().await;
+                if let Some(done_tx) = ack {
+                    let _ = done_tx.send(());
+                }
+                break;
+            }
+            // 3) Check outbound data window before pulling/writing data frames.
+            if let Some(text) = pending_data.pop_front() {
+                enum Gate { Send, WaitGrace, WaitAck }
+                let gate = {
+                    let g = pacer_writer.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let in_flight = g.total_data_written.saturating_sub(g.acked_data_bytes);
+                    if g.rl_waiting {
+                        Gate::WaitAck
+                    } else if in_flight < PACE_WINDOW_MAX || (g.pong_grace_checked && !g.pong_supported) {
+                        Gate::Send
+                    } else if !g.pong_supported {
+                        Gate::WaitGrace
+                    } else {
+                        Gate::WaitAck
+                    }
+                };
+                match gate {
+                    Gate::Send => {
+                        let plen = text.len() as u64;
+                        if ws_sink.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
+                        let need_pace_ping = {
+                            let mut g = pacer_writer.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            g.last_data_write_ns = mono_ns();
+                            g.total_data_written = g.total_data_written.saturating_add(plen);
+                            if (g.pong_supported || !g.pong_grace_checked)
+                                && g.total_data_written.saturating_sub(g.last_ping_target) >= PACE_PING_STRIDE
+                            {
+                                let t = g.total_data_written;
+                                WsPingState::push_pending_ping(&mut g, t, false);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if need_pace_ping
+                            && ws_sink.send(Message::Text(r#"{"t":"ping"}"#.to_string())).await.is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    Gate::WaitGrace => {
+                        pending_data.push_front(text);
+                        tokio::select! {
+                            biased;
+                            _ = pacer_writer.notify.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(40)) => {
+                                let mut g = pacer_writer.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                g.pong_grace_checked = true;
+                            }
+                            msg = out_rx.recv(), if pending_data.len() < 4096 => {
+                                match msg {
+                                    Some(WsOut::Text(t)) => { pending_data.push_back(t); }
+                                    Some(WsOut::Close(ack)) => { pending_close = Some(ack); }
+                                    None => break,
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Gate::WaitAck => {
+                        pending_data.push_front(text);
+                        if let Some(at) = rl_deadline {
+                            tokio::select! {
+                                biased;
+                                _ = pacer_writer.notify.notified() => {}
+                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                                msg = out_rx.recv(), if pending_data.len() < 4096 => {
+                                    match msg {
+                                        Some(WsOut::Text(t)) => { pending_data.push_back(t); }
+                                        Some(WsOut::Close(ack)) => { pending_close = Some(ack); }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = pacer_writer.notify.notified() => {}
+                                msg = out_rx.recv(), if pending_data.len() < 4096 => {
+                                    match msg {
+                                        Some(WsOut::Text(t)) => { pending_data.push_back(t); }
+                                        Some(WsOut::Close(ack)) => { pending_close = Some(ack); }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            // 4) Idle: wait for ping notify, rate-limit probe deadline, or next outbound frame.
+            if let Some(at) = rl_deadline {
+                tokio::select! {
+                    biased;
+                    _ = pacer_writer.notify.notified() => {}
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                    msg = out_rx.recv() => {
+                        match msg {
+                            Some(WsOut::Text(t)) => { pending_data.push_back(t); }
+                            Some(WsOut::Close(ack)) => { pending_close = Some(ack); }
+                            None => break,
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = pacer_writer.notify.notified() => {}
+                    msg = out_rx.recv() => {
+                        match msg {
+                            Some(WsOut::Text(t)) => { pending_data.push_back(t); }
+                            Some(WsOut::Close(ack)) => { pending_close = Some(ack); }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+        let mut g = pacer_writer.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+    });
+    let _writer_guard = AbortOnDrop(writer.abort_handle());
+
+    while let Some(item) = ws_stream.next().await {
+        match item {
+            Ok(Message::Text(text)) => {
+                if ws_in_tx.send(WsIn::Text { idx, gen, text }).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Message::Close(_)) | Err(_) => break,
+            _ => {}
+        }
+    }
+    drop(_writer_guard);
+    let _ = ws_in_tx.send(WsIn::Closed { idx, gen }).await;
+}
+
 enum WsOut {
     Text(String),
     Close(Option<oneshot::Sender<()>>),
@@ -460,6 +869,7 @@ enum WsIn {
         idx: usize,
         gen: u64,
         tx: mpsc::Sender<WsOut>,
+        ping: WsPingState,
     },
     Failed {
         idx: usize,
@@ -520,93 +930,7 @@ fn spawn_endpoint(
     peer_id: String,
     ws_in_tx: mpsc::Sender<WsIn>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let ws = match ws_connect(
-            &ep.ws_url,
-            ep.host_header.as_deref(),
-            ep.origin_header.as_deref(),
-            ep.proxy.as_ref(),
-        )
-        .await
-        {
-            Ok(w) => w,
-            Err(err) => {
-                let _ = ws_in_tx.send(WsIn::Failed { idx, gen, err }).await;
-                return;
-            }
-        };
-        let (mut ws_sink, mut ws_stream) = ws.split();
-        let join_frame = json!({
-            "t": "join",
-            "room": room_id,
-            "peer": peer_id,
-        });
-        if let Err(e) = ws_sink.send(Message::Text(join_frame.to_string())).await {
-            let _ = ws_in_tx
-                .send(WsIn::Failed {
-                    idx,
-                    gen,
-                    err: io::Error::other(format!("ws join send failed: {e}")),
-                })
-                .await;
-            return;
-        }
-        let (out_tx, mut out_rx) = mpsc::channel::<WsOut>(4096);
-        if ws_in_tx
-            .send(WsIn::Opened {
-                idx,
-                gen,
-                tx: out_tx,
-            })
-            .await
-            .is_err()
-        {
-            let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
-            let _ = ws_sink.close().await;
-            return;
-        }
-
-        struct AbortOnDrop(tokio::task::AbortHandle);
-        impl Drop for AbortOnDrop {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
-        let writer = tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                match msg {
-                    WsOut::Text(text) => {
-                        if ws_sink.send(Message::Text(text)).await.is_err() {
-                            break;
-                        }
-                    }
-                    WsOut::Close(ack) => {
-                        let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
-                        let _ = ws_sink.close().await;
-                        if let Some(done_tx) = ack {
-                            let _ = done_tx.send(());
-                        }
-                        break;
-                    }
-                }
-            }
-        });
-        let _writer_guard = AbortOnDrop(writer.abort_handle());
-
-        while let Some(item) = ws_stream.next().await {
-            match item {
-                Ok(Message::Text(text)) => {
-                    if ws_in_tx.send(WsIn::Text { idx, gen, text }).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Close(_)) | Err(_) => break,
-                _ => {}
-            }
-        }
-        drop(_writer_guard);
-        let _ = ws_in_tx.send(WsIn::Closed { idx, gen }).await;
-    })
+    tokio::spawn(run_ws_io(idx, gen, ep, room_id, peer_id, ws_in_tx))
 }
 
 /// Handle to a connected AP2P room running `ap2p_core::RoomEngine`.
@@ -745,6 +1069,7 @@ impl Room {
         }
 
         let mut open_sinks: HashMap<usize, (u64, mpsc::Sender<WsOut>)> = HashMap::new();
+        let mut sink_pings: HashMap<usize, (u64, WsPingState)> = HashMap::new();
         let mut buffered_events: Vec<WsIn> = Vec::new();
         let mut settled = 0usize;
         let mut last_err: Option<io::Error> = None;
@@ -758,8 +1083,9 @@ impl Room {
                     ev_opt = ws_in_rx.recv() => {
                         let Some(ev) = ev_opt else { break; };
                         match ev {
-                            WsIn::Opened { idx, gen, tx } => {
+                            WsIn::Opened { idx, gen, tx, ping } => {
                                 open_sinks.insert(idx, (gen, tx));
+                                sink_pings.insert(idx, (gen, ping));
                                 socket_opened_at.insert(idx, Instant::now());
                                 settled += 1;
                             }
@@ -775,8 +1101,9 @@ impl Room {
             } else {
                 let Some(ev) = ws_in_rx.recv().await else { break; };
                 match ev {
-                    WsIn::Opened { idx, gen, tx } => {
+                    WsIn::Opened { idx, gen, tx, ping } => {
                         open_sinks.insert(idx, (gen, tx));
+                        sink_pings.insert(idx, (gen, ping));
                         socket_opened_at.insert(idx, Instant::now());
                         settled += 1;
                         if total_endpoints > 1 && settled < total_endpoints {
@@ -887,8 +1214,10 @@ impl Room {
             let mut reconnect_attempts: HashMap<usize, u32> = HashMap::new();
             let mut fatal_endpoints: HashSet<usize> = HashSet::new();
             let mut connecting_endpoints: HashSet<usize> = HashSet::new();
-            let mut ping_deadlines: HashMap<usize, (u64, tokio::time::Instant, bool)> =
-                HashMap::new();
+            let mut ping_deadlines: HashMap<
+                usize,
+                (u64, tokio::time::Instant, tokio::time::Instant, Duration, (bool, u64), bool),
+            > = HashMap::new();
             // Mark any initial endpoints that are still settling as connecting.
             for &idx in &pending_initial_eps {
                 if !open_sinks.contains_key(&idx) && endpoint_tasks.contains_key(&idx) {
@@ -1047,77 +1376,7 @@ impl Room {
                 let tx = ws_in_tx_bg.clone();
                 let handle = tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
-                    let ws = match ws_connect(
-                        &ep.ws_url,
-                        ep.host_header.as_deref(),
-                        ep.origin_header.as_deref(),
-                        ep.proxy.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(w) => w,
-                        Err(err) => {
-                            let _ = tx.send(WsIn::Failed { idx, gen, err }).await;
-                            return;
-                        }
-                    };
-                    let (mut ws_sink, mut ws_stream) = ws.split();
-                    let join_frame = json!({ "t": "join", "room": rid, "peer": pid });
-                    if let Err(e) = ws_sink.send(Message::Text(join_frame.to_string())).await {
-                        let _ = tx
-                            .send(WsIn::Failed {
-                                idx,
-                                gen,
-                                err: io::Error::other(format!("ws join send failed: {e}")),
-                            })
-                            .await;
-                        return;
-                    }
-                    let (out_tx, mut out_rx) = mpsc::channel::<WsOut>(4096);
-                    if tx.send(WsIn::Opened { idx, gen, tx: out_tx }).await.is_err() {
-                        let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
-                        let _ = ws_sink.close().await;
-                        return;
-                    }
-                    struct AbortOnDrop(tokio::task::AbortHandle);
-                    impl Drop for AbortOnDrop {
-                        fn drop(&mut self) {
-                            self.0.abort();
-                        }
-                    }
-                    let writer = tokio::spawn(async move {
-                        while let Some(msg) = out_rx.recv().await {
-                            match msg {
-                                WsOut::Text(text) => {
-                                    if ws_sink.send(Message::Text(text)).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                WsOut::Close(ack) => {
-                                    let _ = ws_sink.send(Message::Text(r#"{"t":"leave"}"#.to_string())).await;
-                                    let _ = ws_sink.close().await;
-                                    if let Some(done_tx) = ack {
-                                        let _ = done_tx.send(());
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                    let _writer_guard = AbortOnDrop(writer.abort_handle());
-                    while let Some(item) = ws_stream.next().await {
-                        match item {
-                            Ok(Message::Text(text)) => {
-                                if tx.send(WsIn::Text { idx, gen, text }).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(Message::Close(_)) | Err(_) => break,
-                            _ => {}
-                        }
-                    }
-                    drop(_writer_guard);
-                    let _ = tx.send(WsIn::Closed { idx, gen }).await;
+                    run_ws_io(idx, gen, ep, rid, pid, tx).await;
                 });
                 reconnect_tasks.insert(idx, handle);
             }
@@ -1516,13 +1775,17 @@ impl Room {
                 ws_in_tx_bg: &mpsc::Sender<WsIn>,
                 reconnect_tasks: &mut HashMap<usize, tokio::task::JoinHandle<()>>,
                 endpoint_tasks: &mut HashMap<usize, tokio::task::JoinHandle<()>>,
-                ping_deadlines: &mut HashMap<usize, (u64, tokio::time::Instant, bool)>,
+                ping_deadlines: &mut HashMap<
+                    usize,
+                    (u64, tokio::time::Instant, tokio::time::Instant, Duration, (bool, u64), bool),
+                >,
+                sink_pings: &mut HashMap<usize, (u64, WsPingState)>,
                 reconnect_attempts: &mut HashMap<usize, u32>,
                 fatal_endpoints: &mut HashSet<usize>,
                 connecting_endpoints: &mut HashSet<usize>,
             ) -> bool {
                 match ev {
-                    WsIn::Opened { idx, gen, tx } => {
+                    WsIn::Opened { idx, gen, tx, ping } => {
                         pending_initial_eps.remove(&idx);
                         if socket_gens.get(&idx).copied() != Some(gen) {
                             let _ = tx.try_send(WsOut::Close(None));
@@ -1540,6 +1803,7 @@ impl Room {
                             return true;
                         }
                         open_sinks.insert(idx, (gen, tx));
+                        sink_pings.insert(idx, (gen, ping));
                         socket_opened_at.insert(idx, Instant::now());
                         *ws_closed_emitted = false;
                         let _ = evt_tx.try_send(RoomEvent::ConnectionStatus(
@@ -1606,6 +1870,7 @@ impl Room {
                             return true;
                         }
                         open_sinks.remove(&idx);
+                        sink_pings.remove(&idx);
                         socket_opened_at.remove(&idx);
                         ping_deadlines.remove(&idx);
                         if endpoint_rosters.remove(&idx).is_some() {
@@ -1697,16 +1962,35 @@ impl Room {
                                 val.get("code").and_then(Value::as_str),
                                 Some("rate-limited" | "app-rate-limited")
                             );
-                        if ping_deadlines
+                        if kind == Some("pong") {
+                            let satisfied_wake = sink_pings
+                                .get(&idx)
+                                .filter(|(g, _)| *g == gen)
+                                .map(|(_, p)| p.on_pong())
+                                .unwrap_or(true);
+                            if ping_deadlines
+                                .get(&idx)
+                                .is_some_and(|(g, _, _, _, _, is_wake)| *g == gen && (satisfied_wake || !*is_wake))
+                            {
+                                ping_deadlines.remove(&idx);
+                            }
+                            reconnect_attempts.insert(idx, 0);
+                            return true;
+                        }
+                        if is_rate_limited_err {
+                            if let Some((_, p)) = sink_pings.get(&idx).filter(|(g, _)| *g == gen) {
+                                p.on_rate_limited();
+                            }
+                            if ping_deadlines.get(&idx).is_some_and(|(g, ..)| *g == gen) {
+                                ping_deadlines.remove(&idx);
+                            }
+                        } else if ping_deadlines
                             .get(&idx)
-                            .is_some_and(|(g, _, is_wake)| *g == gen && (!*is_wake || kind == Some("pong") || is_rate_limited_err))
+                            .is_some_and(|(g, _, _, _, _, is_wake)| *g == gen && !*is_wake)
                         {
                             ping_deadlines.remove(&idx);
                         }
                         match kind {
-                            Some("pong") => {
-                                reconnect_attempts.insert(idx, 0);
-                            }
                             Some("error") => {
                                 let code = val
                                     .get("code")
@@ -2011,6 +2295,7 @@ impl Room {
                     &mut reconnect_tasks,
                     &mut endpoint_tasks,
                     &mut ping_deadlines,
+                    &mut sink_pings,
                     &mut reconnect_attempts,
                     &mut fatal_endpoints,
                     &mut connecting_endpoints,
@@ -2023,24 +2308,40 @@ impl Room {
             }
 
             fn arm_ping_deadline(
-                ping_deadlines: &mut HashMap<usize, (u64, tokio::time::Instant, bool)>,
+                ping_deadlines: &mut HashMap<
+                    usize,
+                    (u64, tokio::time::Instant, tokio::time::Instant, Duration, (bool, u64), bool),
+                >,
+                sink_pings: &HashMap<usize, (u64, WsPingState)>,
                 idx: usize,
                 gen: u64,
                 timeout: Duration,
                 is_wake_probe: bool,
             ) {
-                let new_deadline = tokio::time::Instant::now() + timeout;
+                let now = tokio::time::Instant::now();
+                let new_deadline = now + timeout;
+                let cur_prog = sink_pings
+                    .get(&idx)
+                    .filter(|(g, _)| *g == gen)
+                    .map(|(_, p)| p.progress_snapshot())
+                    .unwrap_or((false, 0));
                 match ping_deadlines.get_mut(&idx) {
-                    Some((cur_gen, cur_deadline, cur_wake)) if *cur_gen == gen => {
+                    Some((cur_gen, _armed_at, cur_deadline, cur_win, _base, cur_wake))
+                        if *cur_gen == gen =>
+                    {
                         if is_wake_probe {
                             *cur_wake = true;
                         }
                         if new_deadline < *cur_deadline {
                             *cur_deadline = new_deadline;
+                            *cur_win = timeout;
                         }
                     }
                     _ => {
-                        ping_deadlines.insert(idx, (gen, new_deadline, is_wake_probe));
+                        ping_deadlines.insert(
+                            idx,
+                            (gen, now, new_deadline, timeout, cur_prog, is_wake_probe),
+                        );
                     }
                 }
             }
@@ -2048,7 +2349,7 @@ impl Room {
             while running {
                 let next_ping_deadline = ping_deadlines
                     .values()
-                    .map(|(_, d, _)| *d)
+                    .map(|(_, _, d, _, _, _)| *d)
                     .min();
                 let ping_watchdog = async {
                     match next_ping_deadline {
@@ -2102,6 +2403,7 @@ impl Room {
                                     &mut reconnect_tasks,
                                     &mut endpoint_tasks,
                                     &mut ping_deadlines,
+                                    &mut sink_pings,
                                     &mut reconnect_attempts,
                                     &mut fatal_endpoints,
                                     &mut connecting_endpoints,
@@ -2115,22 +2417,44 @@ impl Room {
                             }
                         }
                         let now_inst = tokio::time::Instant::now();
-                        let expired: Vec<(usize, u64, bool)> = ping_deadlines
-                            .iter()
-                            .filter_map(|(&idx, &(gen, deadline, is_wake))| {
-                                if now_inst >= deadline {
-                                    Some((idx, gen, is_wake))
+                        let max_ext = Duration::from_secs(30);
+                        let mut expired: Vec<(usize, u64, bool)> = Vec::new();
+                        let mut extended: Vec<(usize, (bool, u64), tokio::time::Instant)> = Vec::new();
+                        for (&idx, &(gen, armed_at, deadline, win, base_prog, is_wake)) in
+                            &ping_deadlines
+                        {
+                            if now_inst >= deadline {
+                                let cur_prog = sink_pings
+                                    .get(&idx)
+                                    .filter(|(g, _)| *g == gen)
+                                    .map(|(_, p)| p.progress_snapshot())
+                                    .unwrap_or((false, 0));
+                                let elapsed = now_inst.saturating_duration_since(armed_at);
+                                let made_progress = if cur_prog.0 != base_prog.0 {
+                                    elapsed < max_ext
                                 } else {
-                                    None
+                                    cur_prog.1 > base_prog.1
+                                };
+                                if made_progress && elapsed < max_ext && win > Duration::ZERO {
+                                    extended.push((idx, cur_prog, now_inst + win.min(max_ext - elapsed)));
+                                } else {
+                                    expired.push((idx, gen, is_wake));
                                 }
-                            })
-                            .collect();
+                            }
+                        }
+                        for (idx, cur_prog, next_dl) in extended {
+                            if let Some(entry) = ping_deadlines.get_mut(&idx) {
+                                entry.2 = next_dl;
+                                entry.4 = cur_prog;
+                            }
+                        }
                         for (idx, gen, is_wake) in expired {
                             ping_deadlines.remove(&idx);
                             if open_sinks.get(&idx).is_none_or(|(cg, _)| *cg != gen) {
                                 continue;
                             }
                             open_sinks.remove(&idx);
+                            sink_pings.remove(&idx);
                             socket_opened_at.remove(&idx);
                             if let Some(t) = endpoint_tasks.remove(&idx) {
                                 t.abort();
@@ -2317,6 +2641,7 @@ impl Room {
                                     &mut reconnect_tasks,
                                     &mut endpoint_tasks,
                                     &mut ping_deadlines,
+                                    &mut sink_pings,
                                     &mut reconnect_attempts,
                                     &mut fatal_endpoints,
                                     &mut connecting_endpoints,
@@ -2401,6 +2726,7 @@ impl Room {
                                     if let Some((_, sink)) = open_sinks.remove(idx) {
                                         let _ = sink.try_send(WsOut::Close(None));
                                     }
+                                    sink_pings.remove(idx);
                                     socket_opened_at.remove(idx);
                                     if endpoint_rosters.remove(idx).is_some() {
                                         had_fatal_roster = true;
@@ -2414,17 +2740,18 @@ impl Room {
                                         break;
                                     }
                                 }
-                                for (&idx, (gen, sink)) in &open_sinks {
+                                for (&idx, (gen, _sink)) in &open_sinks {
                                     if socket_opened_at.get(&idx).is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
                                         reconnect_attempts.insert(idx, 0);
                                     }
-                                    match sink.try_send(WsOut::Text(r#"{"t":"ping"}"#.to_string())) {
-                                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
-                                            arm_ping_deadline(&mut ping_deadlines, idx, *gen, wake_probe_timeout, true);
-                                        }
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                                            arm_ping_deadline(&mut ping_deadlines, idx, *gen, Duration::ZERO, true);
-                                        }
+                                    let ok = sink_pings
+                                        .get(&idx)
+                                        .filter(|(g, _)| g == gen)
+                                        .is_some_and(|(_, p)| p.send_ping(true));
+                                    if ok {
+                                        arm_ping_deadline(&mut ping_deadlines, &sink_pings, idx, *gen, wake_probe_timeout, true);
+                                    } else {
+                                        arm_ping_deadline(&mut ping_deadlines, &sink_pings, idx, *gen, Duration::ZERO, true);
                                     }
                                 }
                                 for idx in 0..total_endpoints {
@@ -2571,17 +2898,18 @@ impl Room {
                         }
                     }
                     _ = ping.tick() => {
-                        for (&idx, (gen, tx)) in &open_sinks {
+                        for (&idx, (gen, _tx)) in &open_sinks {
                             if socket_opened_at.get(&idx).is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
                                 reconnect_attempts.insert(idx, 0);
                             }
-                            match tx.try_send(WsOut::Text(r#"{"t":"ping"}"#.to_string())) {
-                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
-                                    arm_ping_deadline(&mut ping_deadlines, idx, *gen, ping_timeout, false);
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    arm_ping_deadline(&mut ping_deadlines, idx, *gen, Duration::ZERO, false);
-                                }
+                            let ok = sink_pings
+                                .get(&idx)
+                                .filter(|(g, _)| g == gen)
+                                .is_some_and(|(_, p)| p.send_ping(false));
+                            if ok {
+                                arm_ping_deadline(&mut ping_deadlines, &sink_pings, idx, *gen, ping_timeout, false);
+                            } else {
+                                arm_ping_deadline(&mut ping_deadlines, &sink_pings, idx, *gen, Duration::ZERO, false);
                             }
                         }
                     }

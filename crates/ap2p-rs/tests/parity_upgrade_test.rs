@@ -972,3 +972,354 @@ async fn silent_relay_wake_probe_and_fifo_events_and_dskey_rotation() {
     rb3.close().await;
     server.abort();
 }
+
+async fn start_zombie_throttle_fwd(
+    target_addr: String,
+) -> (
+    String,
+    Arc<AtomicBool>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://127.0.0.1:{}/ws", listener.local_addr().unwrap().port());
+    let blackhole_first = Arc::new(AtomicBool::new(false));
+    let throttle_bps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bh = blackhole_first.clone();
+    let tb = throttle_bps.clone();
+    let task = tokio::spawn(async move {
+        let mut conn_id = 0usize;
+        loop {
+            let Ok((client, _)) = listener.accept().await else { break; };
+            conn_id += 1;
+            let cid = conn_id;
+            let dst = target_addr.clone();
+            let bhc = bh.clone();
+            let tbc = tb.clone();
+            tokio::spawn(async move {
+                let Ok(upstream) = tokio::net::TcpStream::connect(&dst).await else { return; };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut ur, mut uw) = upstream.into_split();
+                let bh1 = bhc.clone();
+                let tb1 = tbc.clone();
+                let mut t1 = tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = cr.read(&mut buf).await else { break; };
+                        if n == 0 { break; }
+                        if cid == 1 && bh1.load(Ordering::Acquire) { continue; }
+                        let bps = tb1.load(Ordering::Acquire);
+                        let mut off = 0;
+                        while off < n {
+                            let step = if bps > 0 { 2048.min(n - off) } else { n - off };
+                            if uw.write_all(&buf[off..off + step]).await.is_err() { return; }
+                            off += step;
+                            if bps > 0 {
+                                let us = ((step * 1_000_000) / bps).max(1) as u64;
+                                tokio::time::sleep(Duration::from_micros(us)).await;
+                            }
+                        }
+                    }
+                });
+                let bh2 = bhc.clone();
+                let mut t2 = tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = ur.read(&mut buf).await else { break; };
+                        if n == 0 { break; }
+                        if cid == 1 && bh2.load(Ordering::Acquire) { continue; }
+                        if cw.write_all(&buf[..n]).await.is_err() { break; }
+                    }
+                });
+                tokio::select! {
+                    _ = &mut t1 => t2.abort(),
+                    _ = &mut t2 => t1.abort(),
+                }
+            });
+        }
+    });
+    (url, blackhole_first, throttle_bps, task)
+}
+
+#[tokio::test]
+async fn zombie_relay_reconnect_and_slow_active_wake() {
+    let (relay_url, server) = start_mock_relay(Arc::new(Mutex::new(None))).await;
+    let target_addr = relay_url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/ws")
+        .to_string();
+    let cfg = NamespaceConfig::new("org.example.rs-v015/v1").unwrap();
+
+    // A) Zombie-relay silent loss: conn #1 is blackholed WITHOUT closing either TCP half.
+    let (z_url, bh_first, _, z_task) = start_zombie_throttle_fwd(target_addr.clone()).await;
+    let sec_a = RoomSecret::from_bytes(vec![0x91; 32]).unwrap();
+    let fixed_a = "000000000000000000000000000000aa";
+    let mut oa = RoomOptions::new(&z_url, cfg.clone(), sec_a.clone());
+    oa.peer_id = Some(fixed_a.to_string());
+    oa.identity = Some(ap2p_rs::HybridIdentity::from_seed(&[0x31; 32], &cfg));
+    oa.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    oa.ping_timeout = Duration::from_secs(10);
+    oa.wake_probe_timeout = Duration::from_millis(400);
+    let mut ob = RoomOptions::new(&relay_url, cfg.clone(), sec_a.clone());
+    ob.identity = Some(ap2p_rs::HybridIdentity::from_seed(&[0x42; 32], &cfg));
+    ob.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    let (ra, mut ea) = Room::connect(oa).await.unwrap();
+    let (rb, mut eb) = Room::connect(ob).await.unwrap();
+    let b_pid = rb.peer_id().to_string();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &b_pid)),
+    ).await.is_ok());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut eb, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == fixed_a)),
+    ).await.is_ok());
+
+    bh_first.store(true, Ordering::Release);
+    ra.wake().await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        recv_until(&mut eb, |e| matches!(e, RoomEvent::PeerLeft { peer_id } if peer_id == fixed_a)),
+    ).await.is_ok(), "B must emit PeerLeft on silent reconnect");
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        recv_until(&mut eb, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == fixed_a)),
+    ).await.is_ok(), "B must re-verify A under same peer_id");
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &b_pid)),
+    ).await.is_ok(), "A must re-verify B");
+    ra.send_json_to(&b_pid, json!({ "dir": "a->b" })).await.unwrap();
+    rb.send_json_to(fixed_a, json!({ "dir": "b->a" })).await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut eb, |e| matches!(e, RoomEvent::Message { payload, .. } if payload["dir"] == "a->b")),
+    ).await.is_ok());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::Message { payload, .. } if payload["dir"] == "b->a")),
+    ).await.is_ok());
+    ra.close().await;
+    rb.close().await;
+    z_task.abort();
+
+    // B) Slow active link (~125 KB/s): queueing 20 x 30 KB binary messages + wake() must NOT drop.
+    let (s_url, _, throttle_bps, s_task) = start_zombie_throttle_fwd(target_addr).await;
+    let sec_b = RoomSecret::from_bytes(vec![0x92; 32]).unwrap();
+    let mut soa = RoomOptions::new(&s_url, cfg.clone(), sec_b.clone());
+    soa.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    soa.ping_timeout = Duration::from_secs(10);
+    soa.wake_probe_timeout = Duration::from_millis(1200);
+    let mut sob = RoomOptions::new(&relay_url, cfg.clone(), sec_b.clone());
+    sob.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    let (sra, mut sea) = Room::connect(soa).await.unwrap();
+    let (srb, mut seb) = Room::connect(sob).await.unwrap();
+    let sa_pid = sra.peer_id().to_string();
+    let sb_pid = srb.peer_id().to_string();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut sea, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &sb_pid)),
+    ).await.is_ok());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut seb, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &sa_pid)),
+    ).await.is_ok());
+
+    throttle_bps.store(125_000, Ordering::Release);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dr_flag = dropped.clone();
+    let watch = tokio::spawn(async move {
+        while let Some(ev) = sea.recv().await {
+            if matches!(ev, RoomEvent::ConnectionStatus(RoomConnectionStatus::Reconnecting { .. })) {
+                dr_flag.store(true, Ordering::Release);
+            }
+        }
+    });
+    for i in 0u8..20 {
+        sra.send_binary_to(&sb_pid, vec![i; 30_000]).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    sra.wake().await.unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(20);
+    while seen.len() < 20 && tokio::time::Instant::now() < dl {
+        if let Ok(Some(RoomEvent::Binary { data, .. })) = tokio::time::timeout(Duration::from_secs(2), seb.recv()).await {
+            if data.len() == 30_000 {
+                seen.insert(data[0]);
+            }
+        }
+    }
+    watch.abort();
+    assert!(!dropped.load(Ordering::Acquire), "wake() must NOT drop an active slow socket");
+    assert_eq!(seen.len(), 20, "all 20/20 30KB binary messages must arrive");
+    sra.close().await;
+    srb.close().await;
+    s_task.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn rate_limited_ping_drop_recovers_and_preserves_wake() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay_url = format!("ws://{addr}/ws");
+    let rooms: Arc<Mutex<HashMap<String, HashMap<String, mpsc::UnboundedSender<Message>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let target_pid = Arc::new(Mutex::new(String::new()));
+    let rl_once = Arc::new(AtomicBool::new(false));
+    let rl_drops = Arc::new(AtomicUsize::new(0));
+
+    let rooms_srv = rooms.clone();
+    let target_srv = target_pid.clone();
+    let rl_once_srv = rl_once.clone();
+    let rl_drops_srv = rl_drops.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let rooms = rooms_srv.clone();
+            let target_pid = target_srv.clone();
+            let rl_once = rl_once_srv.clone();
+            let rl_drops = rl_drops_srv.clone();
+            tokio::spawn(async move {
+                let ws = match accept_async(stream).await {
+                    Ok(w) => w,
+                    Err(_) => return,
+                };
+                let (mut sink, mut stream) = ws.split();
+                let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+                let writer = tokio::spawn(async move {
+                    while let Some(m) = rx.recv().await {
+                        if sink.send(m).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut joined: Option<(String, String)> = None;
+                while let Some(Ok(msg)) = stream.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                    match v.get("t").and_then(Value::as_str).unwrap_or("") {
+                        "join" => {
+                            let rm = v.get("room").and_then(Value::as_str).unwrap_or("").to_string();
+                            let pr = v.get("peer").and_then(Value::as_str).unwrap_or("").to_string();
+                            let mut rs = rooms.lock().unwrap();
+                            let entry = rs.entry(rm.clone()).or_default();
+                            let existing: Vec<String> = entry.keys().cloned().collect();
+                            for o in entry.values() {
+                                let _ = o.send(Message::Text(json!({ "t": "peer-joined", "peer": pr }).to_string()));
+                            }
+                            entry.insert(pr.clone(), tx.clone());
+                            joined = Some((rm, pr));
+                            let _ = tx.send(Message::Text(json!({ "t": "peers", "peers": existing }).to_string()));
+                        }
+                        "signal" => {
+                            if let Some((rm, pr)) = &joined {
+                                let is_t = pr == &*target_pid.lock().unwrap();
+                                if is_t && rl_once.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                                    rl_drops.store(3, Ordering::Release);
+                                    let _ = tx.send(Message::Text(json!({ "t": "error", "code": "rate-limited" }).to_string()));
+                                    continue;
+                                }
+                                if is_t && rl_drops.load(Ordering::Acquire) > 0 {
+                                    continue;
+                                }
+                                let to = v.get("to").and_then(Value::as_str).unwrap_or("");
+                                if let Some(dest) = rooms.lock().unwrap().get(rm).and_then(|m| m.get(to)).cloned() {
+                                    let _ = dest.send(Message::Text(json!({
+                                        "t": "signal", "from": pr, "payload": v.get("payload").cloned().unwrap_or(Value::Null),
+                                    }).to_string()));
+                                }
+                            }
+                        }
+                        "ping" => {
+                            let is_t = joined.as_ref().is_some_and(|(_, pr)| pr == &*target_pid.lock().unwrap());
+                            if is_t {
+                                let cur = rl_drops.load(Ordering::Acquire);
+                                if cur > 0 {
+                                    rl_drops.store(cur - 1, Ordering::Release);
+                                    continue;
+                                }
+                            }
+                            let _ = tx.send(Message::Text(r#"{"t":"pong"}"#.to_string()));
+                        }
+                        "leave" => break,
+                        _ => {}
+                    }
+                }
+                if let Some((rm, pr)) = joined {
+                    let mut rs = rooms.lock().unwrap();
+                    if let Some(m) = rs.get_mut(&rm) {
+                        m.remove(&pr);
+                        for o in m.values() {
+                            let _ = o.send(Message::Text(json!({ "t": "peer-left", "peer": pr }).to_string()));
+                        }
+                    }
+                }
+                writer.abort();
+            });
+        }
+    });
+
+    let cfg = NamespaceConfig::new("ap2p-rl-rs-test/v1").unwrap();
+    let sec = RoomSecret::from_bytes(vec![0x95; 32]).unwrap();
+    let mut oa = RoomOptions::new(&relay_url, cfg.clone(), sec.clone());
+    oa.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    oa.ping_timeout = Duration::from_secs(10);
+    oa.wake_probe_timeout = Duration::from_millis(1500);
+    let mut ob = RoomOptions::new(&relay_url, cfg.clone(), sec.clone());
+    ob.ip_privacy = ap2p_rs::IpPrivacy::WsOnly;
+    let (ra, mut ea) = Room::connect(oa).await.unwrap();
+    let (rb, mut eb) = Room::connect(ob).await.unwrap();
+    let a_pid = ra.peer_id().to_string();
+    let b_pid = rb.peer_id().to_string();
+    *target_pid.lock().unwrap() = a_pid.clone();
+
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut ea, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &b_pid)),
+    ).await.is_ok());
+    assert!(tokio::time::timeout(
+        Duration::from_secs(4),
+        recv_until(&mut eb, |e| matches!(e, RoomEvent::PeerVerified { peer_id, .. } if peer_id == &a_pid)),
+    ).await.is_ok());
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dr_flag = dropped.clone();
+    let watch = tokio::spawn(async move {
+        while let Some(ev) = ea.recv().await {
+            if matches!(ev, RoomEvent::ConnectionStatus(RoomConnectionStatus::Reconnecting { .. })) {
+                dr_flag.store(true, Ordering::Release);
+            }
+        }
+    });
+    ra.send_binary_to(&b_pid, vec![99u8]).await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(3),
+        recv_until(&mut eb, |e| matches!(e, RoomEvent::Binary { data, .. } if data == &[99u8])),
+    ).await.is_ok());
+    rl_once.store(true, Ordering::Release);
+    for i in 0u8..5 {
+        ra.send_binary_to(&b_pid, vec![i; 20_000]).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    rl_drops.store(0, Ordering::Release);
+    ra.wake().await.unwrap();
+    for i in 5u8..12 {
+        ra.send_binary_to(&b_pid, vec![i; 20_000]).await.unwrap();
+    }
+    let mut got = std::collections::HashSet::new();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while got.len() < 7 && tokio::time::Instant::now() < dl {
+        if let Ok(Some(RoomEvent::Binary { data, .. })) = tokio::time::timeout(Duration::from_millis(500), eb.recv()).await {
+            if data.len() == 20_000 {
+                got.insert(data[0]);
+            }
+        }
+    }
+    watch.abort();
+    assert!(!dropped.load(Ordering::Acquire), "wake() must NOT tear down socket after rate-limited ping drops");
+    assert!(got.len() >= 7, "expected post-recovery throughput (got {})", got.len());
+    ra.close().await;
+    rb.close().await;
+    server.abort();
+}

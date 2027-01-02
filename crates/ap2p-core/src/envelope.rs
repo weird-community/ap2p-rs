@@ -169,9 +169,10 @@ pub fn seal_control(
     })
 }
 
-/// Opens a `/ws` unicast control envelope with replay-window check (committed strictly post-AEAD).
+/// Opens a `/ws` unicast control envelope with replay-window check (committed strictly post-AEAD),
+/// returning both the decrypted JSON value and the authenticated outer `conn_nonce`.
 #[allow(clippy::too_many_arguments)]
-pub fn open_control(
+pub fn open_control_with_cn(
     cfg: &NamespaceConfig,
     room_id: &str,
     from: &str,
@@ -180,7 +181,7 @@ pub fn open_control(
     env: &JsonEnvelope,
     replay: &mut ReplayWindow,
     max_json_depth: usize,
-) -> Option<Value> {
+) -> Option<(Value, [u8; 16])> {
     if env.v != ENVELOPE_VERSION || !is_valid_peer_id(from) || !is_valid_peer_id(to) {
         return None;
     }
@@ -206,7 +207,22 @@ pub fn open_control(
         return None;
     }
     replay.commit_conn(cn, epoch, counter);
-    Some(val)
+    Some((val, cn))
+}
+
+/// Opens a `/ws` unicast control envelope with replay-window check (committed strictly post-AEAD).
+#[allow(clippy::too_many_arguments)]
+pub fn open_control(
+    cfg: &NamespaceConfig,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    k_sig: &[u8; 32],
+    env: &JsonEnvelope,
+    replay: &mut ReplayWindow,
+    max_json_depth: usize,
+) -> Option<Value> {
+    open_control_with_cn(cfg, room_id, from, to, k_sig, env, replay, max_json_depth).map(|(v, _)| v)
 }
 
 fn is_valid_mailbox_inner(cfg: &NamespaceConfig, val: &Value) -> bool {

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::chunking::{
     dc_slice_size, relay_slice_size, split_into_chunks, ChunkEncoding, ChunkMessage,
@@ -17,14 +18,15 @@ use crate::derivations::{
     derive_pubsub_topic, derive_room_id, derive_sig_key, is_valid_peer_id, RoomSecret,
 };
 use crate::envelope::{
-    open_control, seal_control, JsonEnvelope, PREFIX_BINARY_DC, PREFIX_BINARY_DIRECT,
+    open_control, open_control_with_cn, seal_control, JsonEnvelope, PREFIX_BINARY_DC,
+    PREFIX_BINARY_DIRECT,
 };
 use crate::error::CoreError;
 use crate::identity::{
     delegation_cert_hash, verify_delegation_cert, verify_dskey_identity_sig,
-    verify_identity_assertion_at, verify_revocation_tombstone, verify_skey_identity_sig,
-    Fingerprint, HybridIdentity, IdentityAssertion, PeerDelegationInfo, PeerPublicKeys,
-    RevocationStore, RevocationTombstone, CAP_ROOM,
+    verify_hello_session_sig, verify_identity_assertion_at, verify_revocation_tombstone,
+    verify_skey_identity_sig, Fingerprint, HybridIdentity, IdentityAssertion, PeerDelegationInfo,
+    PeerPublicKeys, RevocationStore, RevocationTombstone, SkeyIdentitySig, CAP_ROOM,
 };
 use crate::ip_privacy::{allows_direct_in_mesh, sanitize_and_validate_sdp, scrub_ice_candidate};
 use crate::json_guard::check_json_depth;
@@ -49,6 +51,33 @@ const MAX_DEPARTED_PEERS: usize = 4096;
 const MAX_VERIFIED_PEERS: usize = 256;
 const MAX_OVERFLOW_REVOCATIONS: usize = 256;
 const MAX_MEDIA_SIGNAL_BYTES: usize = 65_536;
+const MAX_RETIRED_RKS: usize = 32;
+const MAX_RETIRED_KEY_EPOCHS: usize = 64;
+const REHELLO_COOLDOWN_MS: u64 = 1_000;
+const HELLO_REQ_COOLDOWN_MS: u64 = 1_000;
+const HELLO_RETRY_INTERVAL_MS: u64 = 2_000;
+const MAX_HELLO_RETRIES: u8 = 4;
+
+fn max_plausible_key_floor(now_ms: u64) -> u64 {
+    now_ms
+        .saturating_add(1_000)
+        .saturating_mul(1_000)
+        .min(u64::MAX / 2)
+}
+
+fn hash_rk(rk: &[u8; XWING_PUB_LEN]) -> [u8; 32] {
+    Sha256::digest(rk).into()
+}
+
+fn push_bounded_unique<T: Eq>(q: &mut VecDeque<T>, item: T, cap: usize) {
+    if q.contains(&item) {
+        return;
+    }
+    if q.len() >= cap {
+        q.pop_front();
+    }
+    q.push_back(item);
+}
 
 fn sanitize_media_signal_payload(payload: &Value, allow_direct: bool) -> Option<Value> {
     let obj = payload.as_object()?;
@@ -398,6 +427,9 @@ struct DepartedPeerFloor {
     last_dskey_gen: u64,
     retired_dskey_epochs: VecDeque<[u8; 4]>,
     prior_identity: Option<Fingerprint>,
+    last_rk_hash: Option<[u8; 32]>,
+    max_hello_seq_for_rk: u64,
+    retired_rks: VecDeque<[u8; 32]>,
 }
 
 struct PeerState {
@@ -443,6 +475,14 @@ struct PeerState {
     last_key_req_epoch: Option<[u8; 4]>,
     last_key_res_ms: Option<u64>,
     last_key_res_skey_gen: u64,
+    max_hello_seq_for_rk: u64,
+    retired_rks: VecDeque<[u8; 32]>,
+    last_rehello_ms: Option<u64>,
+    last_hello_sent_ms: u64,
+    hello_retry_count: u8,
+    last_hello_req_sent_ms: Option<u64>,
+    last_hello_req_reply_ms: Option<u64>,
+    applied_skey_floor: bool,
 }
 
 enum QueuedOutbound {
@@ -476,6 +516,7 @@ pub struct RoomEngine {
     limits: RoomLimits,
     ephemeral_kem: EphemeralRoomKem,
     control_sealer: Sealer,
+    next_hello_seq: u64,
     next_skey_gen: u64,
     next_dskey_gen: u64,
     outbound_skey: OutboundSenderKey,
@@ -575,6 +616,7 @@ impl RoomEngine {
             limits,
             ephemeral_kem,
             control_sealer,
+            next_hello_seq: 0,
             next_skey_gen: 1,
             next_dskey_gen: 0,
             outbound_skey: OutboundSenderKey::generate_with_gen(1, now_ms, rng),
@@ -1136,17 +1178,192 @@ impl RoomEngine {
         })
     }
 
-    fn build_hello_json(&self) -> String {
+    #[inline(never)]
+    fn send_hello_to(
+        &mut self,
+        to: &str,
+        reply: bool,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) {
+        self.next_hello_seq = self.next_hello_seq.saturating_add(1);
+        let seq = self.next_hello_seq;
+        let cn = *self.control_sealer.conn_nonce();
         let mut obj = serde_json::Map::new();
         obj.insert("kind".to_string(), json!("hello"));
         obj.insert("rk".to_string(), json!(self.ephemeral_kem.public_b64url()));
+        obj.insert("seq".to_string(), json!(seq));
+        obj.insert("reply".to_string(), json!(reply));
+        if let Some(peer_rk) = self.peers.get(to).and_then(|p| p.rk) {
+            obj.insert(
+                "ack_rk_h".to_string(),
+                json!(URL_SAFE_NO_PAD.encode(hash_rk(&peer_rk))),
+            );
+        }
+        let (skey_floor, dskey_floor) = self
+            .peers
+            .get(to)
+            .map(|p| (p.min_skey_gen, p.min_dskey_gen))
+            .unwrap_or((0, 0));
+        if skey_floor > 0 {
+            obj.insert("skey_floor".to_string(), json!(skey_floor));
+        }
+        if dskey_floor > 0 {
+            obj.insert("dskey_floor".to_string(), json!(dskey_floor));
+        }
         if let Some(ref assertion) = self.self_assertion {
             obj.insert(
                 "id".to_string(),
                 serde_json::to_value(assertion).expect("assertion json"),
             );
+            if let Some(ref id) = self.identity {
+                if let Ok(hsig) = id.sign_hello_session(
+                    &self.cfg,
+                    &self.room_id,
+                    &self.self_peer_id,
+                    to,
+                    self.ephemeral_kem.public_bytes(),
+                    &cn,
+                    seq,
+                    reply,
+                    skey_floor,
+                    dskey_floor,
+                    rng,
+                ) {
+                    let mut hm = serde_json::Map::new();
+                    hm.insert("ed_sig".to_string(), Value::String(hsig.ed_sig));
+                    hm.insert("mldsa_sig".to_string(), Value::String(hsig.mldsa_sig));
+                    obj.insert("hsig".to_string(), Value::Object(hm));
+                }
+            }
         }
-        Value::Object(obj).to_string()
+        let inner = Value::Object(obj).to_string();
+        if let Some(cmd) = self.seal_control_to(to, &inner) {
+            cmds.push(cmd);
+            if let Some(p) = self.peers.get_mut(to) {
+                p.last_hello_sent_ms = now_ms;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn maybe_send_hello_req(
+        &mut self,
+        to: &str,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) {
+        let (allowed, send_own_hello) = match self.peers.get(to) {
+            Some(p) => (
+                p.last_hello_req_sent_ms
+                    .is_none_or(|t| now_ms.saturating_sub(t) >= HELLO_REQ_COOLDOWN_MS),
+                !p.verified && now_ms > p.last_hello_sent_ms,
+            ),
+            None => return,
+        };
+        if !allowed {
+            return;
+        }
+        if send_own_hello {
+            self.send_hello_to(to, false, now_ms, rng, cmds);
+        }
+        let my_rk_h = URL_SAFE_NO_PAD.encode(hash_rk(self.ephemeral_kem.public_bytes()));
+        let req_json = json!({ "kind": "hello_req", "rk_h": my_rk_h }).to_string();
+        if let Some(cmd) = self.seal_control_to(to, &req_json) {
+            if let Some(p) = self.peers.get_mut(to) {
+                p.last_hello_req_sent_ms = Some(now_ms);
+            }
+            cmds.push(cmd);
+        }
+    }
+
+    #[inline(never)]
+    fn reset_verified_peer_session(
+        &mut self,
+        from: &str,
+        new_rk: [u8; XWING_PUB_LEN],
+        new_seq: u64,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+        cmds: &mut Vec<RoomCommand>,
+    ) {
+        let had_pc = self
+            .peers
+            .get(from)
+            .is_some_and(|p| p.dc_created_relay_only.is_some() || p.dc_open);
+        if had_pc {
+            cmds.push(RoomCommand::ClosePeerConnection {
+                peer_id: from.to_string(),
+            });
+        }
+        cmds.push(RoomCommand::EmitPeerLeft {
+            peer_id: from.to_string(),
+        });
+        if let Some(peer) = self.peers.get_mut(from) {
+            if let Some(sk) = peer.inbound_skey.take() {
+                peer.min_skey_gen = peer.min_skey_gen.max(sk.gen());
+                for ep in sk.all_known_epochs() {
+                    push_bounded_unique(&mut peer.retired_skey_epochs, ep, MAX_RETIRED_KEY_EPOCHS);
+                }
+            }
+            if let Some(dsk) = peer.inbound_dskey.take() {
+                peer.min_dskey_gen = peer.min_dskey_gen.max(dsk.gen());
+                for ep in dsk.all_known_epochs() {
+                    push_bounded_unique(
+                        &mut peer.retired_dskey_epochs,
+                        ep,
+                        MAX_RETIRED_KEY_EPOCHS,
+                    );
+                }
+            }
+            if let Some(old_rk) = peer.rk.take() {
+                if old_rk != new_rk {
+                    push_bounded_unique(&mut peer.retired_rks, hash_rk(&old_rk), MAX_RETIRED_RKS);
+                }
+            }
+            peer.verified = false;
+            peer.outbound_dskey = None;
+            peer.dskey_sent_epoch = None;
+            peer.skey_sent_epoch = None;
+            peer.pending_inbound.clear();
+            peer.pending_inbound_bytes = 0;
+            peer.pending_direct_inbound.clear();
+            peer.pending_direct_inbound_bytes = 0;
+            peer.pending_media_purge = false;
+            peer.reassembler = ChunkReassembler::new(
+                self.limits.max_concurrent_assemblies,
+                self.limits.max_assembly_bytes,
+                self.limits.max_assembly_age_ms,
+            );
+            peer.direct_reassembler = ChunkReassembler::new(
+                self.limits.max_concurrent_assemblies,
+                self.limits.max_assembly_bytes,
+                self.limits.max_assembly_age_ms,
+            );
+            peer.dc_open = false;
+            peer.dc_created_relay_only = None;
+            peer.pc_answered_offer = false;
+            peer.trusted_direct = false;
+            peer.direct_trust_resolved = false;
+            peer.rtc_neg_id = 0;
+            peer.dropped_offer_neg_id = 0;
+            peer.dc_negotiation_started_ms = None;
+            peer.restart_attempt = 0;
+            peer.next_retry_at_ms = None;
+            peer.last_restart_ask_ms = None;
+            peer.last_fast_restart_ms = None;
+            peer.last_key_req_ms = None;
+            peer.last_key_req_epoch = None;
+            peer.last_key_res_ms = None;
+            peer.last_key_res_skey_gen = 0;
+            peer.max_hello_seq_for_rk = new_seq;
+            peer.last_rehello_ms = Some(now_ms);
+            peer.rk = Some(new_rk);
+        }
+        self.rotate_skey_with_reason(now_ms, rng, true, cmds);
+        self.send_hello_to(from, true, now_ms, rng, cmds);
     }
 
     #[inline(never)]
@@ -1215,6 +1432,9 @@ impl RoomEngine {
                 last_dskey_gen,
                 retired_dskey_epochs,
                 prior_identity,
+                last_rk_hash: peer.rk.as_ref().map(hash_rk),
+                max_hello_seq_for_rk: peer.max_hello_seq_for_rk,
+                retired_rks: peer.retired_rks,
             },
         );
     }
@@ -1717,6 +1937,7 @@ impl RoomEngine {
         self.rotate_skey_with_reason(now_ms, rng, false, cmds);
     }
 
+    #[inline(never)]
     fn rotate_skey_with_reason(
         &mut self,
         now_ms: u64,
@@ -2014,6 +2235,7 @@ impl RoomEngine {
         compute_group_safety_number(&self.cfg, &self.room_id, &commits).ok()
     }
 
+    #[inline(never)]
     fn maybe_initiate_webrtc(
         &mut self,
         peer_id: &str,
@@ -3118,6 +3340,8 @@ impl RoomEngine {
                         p.pending_inbound = remaining;
                         p.pending_inbound_bytes = remaining_bytes;
                     }
+                } else {
+                    self.maybe_send_hello_req(from, now_ms, rng, cmds);
                 }
             }
             "dskey" => {
@@ -3270,6 +3494,8 @@ impl RoomEngine {
                         p.pending_direct_inbound = remaining_direct;
                         p.pending_direct_inbound_bytes = remaining_direct_bytes;
                     }
+                } else {
+                    self.maybe_send_hello_req(from, now_ms, rng, cmds);
                 }
             }
             "key_req" => {
@@ -3508,6 +3734,9 @@ impl RoomEngine {
                         min_dskey_gen,
                         retired_dskey_epochs,
                         expected_identity,
+                        retired_rks,
+                        _last_rk_hash,
+                        _max_hello_seq_for_rk,
                     ) = match floor {
                         Some(f) => (
                             f.control_replay,
@@ -3516,6 +3745,9 @@ impl RoomEngine {
                             f.last_dskey_gen,
                             f.retired_dskey_epochs,
                             f.prior_identity,
+                            f.retired_rks,
+                            f.last_rk_hash,
+                            f.max_hello_seq_for_rk,
                         ),
                         None => (
                             ReplayWindow::new(),
@@ -3524,6 +3756,9 @@ impl RoomEngine {
                             0,
                             VecDeque::new(),
                             None,
+                            VecDeque::new(),
+                            None,
+                            0,
                         ),
                     };
                     self.unverified_order.push_back(id.clone());
@@ -3580,12 +3815,17 @@ impl RoomEngine {
                             last_key_req_epoch: None,
                             last_key_res_ms: None,
                             last_key_res_skey_gen: 0,
+                            max_hello_seq_for_rk: 0,
+                            retired_rks,
+                            last_rehello_ms: None,
+                            last_hello_sent_ms: now_ms,
+                            hello_retry_count: 0,
+                            last_hello_req_sent_ms: None,
+                            last_hello_req_reply_ms: None,
+                            applied_skey_floor: false,
                         },
                     );
-                    let hello = self.build_hello_json();
-                    if let Some(cmd) = self.seal_control_to(&id, &hello) {
-                        cmds.push(cmd);
-                    }
+                    self.send_hello_to(&id, false, now_ms, rng, &mut cmds);
                 }
 
                 if verified_left {
@@ -3611,7 +3851,7 @@ impl RoomEngine {
                 };
                 let ctrl_val = {
                     let peer = self.peers.get_mut(&from).expect("exists");
-                    open_control(
+                    open_control_with_cn(
                         &self.cfg,
                         &self.room_id,
                         &from,
@@ -3622,16 +3862,66 @@ impl RoomEngine {
                         self.limits.max_json_depth,
                     )
                 };
-                if let Some(val) = ctrl_val {
+                if let Some((val, ctrl_cn)) = ctrl_val {
                     let Some(was_verified) = self.peers.get(&from).map(|p| p.verified) else {
                         return cmds;
                     };
                     let kind = val.get("kind").and_then(Value::as_str).unwrap_or("");
                     match kind {
-                        "hello" => {
-                            if was_verified {
+                        "hello_req" => {
+                            let req_rk_h: Option<[u8; 32]> = match val.get("rk_h") {
+                                Some(v) if !v.is_null() => {
+                                    let Some(h) = v
+                                        .as_str()
+                                        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+                                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                                    else {
+                                        return cmds;
+                                    };
+                                    Some(h)
+                                }
+                                _ => None,
+                            };
+                            let allowed = self.peers.get(&from).is_some_and(|p| {
+                                p.last_hello_req_reply_ms.is_none_or(|t| {
+                                    now_ms.saturating_sub(t) >= HELLO_REQ_COOLDOWN_MS
+                                })
+                            });
+                            if !allowed {
                                 return cmds;
                             }
+                            if let Some(p) = self.peers.get_mut(&from) {
+                                p.last_hello_req_reply_ms = Some(now_ms);
+                            }
+                            let rk_mismatch = was_verified
+                                && req_rk_h.is_some_and(|h| {
+                                    self.peers
+                                        .get(&from)
+                                        .and_then(|p| p.rk)
+                                        .map(|r| hash_rk(&r))
+                                        != Some(h)
+                                });
+                            if rk_mismatch {
+                                let my_rk_h = URL_SAFE_NO_PAD
+                                    .encode(hash_rk(self.ephemeral_kem.public_bytes()));
+                                let req_json =
+                                    json!({ "kind": "hello_req", "rk_h": my_rk_h }).to_string();
+                                if let Some(cmd) = self.seal_control_to(&from, &req_json) {
+                                    cmds.push(cmd);
+                                }
+                            } else {
+                                self.send_hello_to(&from, true, now_ms, rng, &mut cmds);
+                                if was_verified {
+                                    self.send_skey_to(&from, now_ms, rng, &mut cmds);
+                                }
+                            }
+                        }
+                        "hello" => {
+                            let is_reply = val
+                                .get("reply")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let seq = val.get("seq").and_then(Value::as_u64);
                             let Some(rk): Option<[u8; XWING_PUB_LEN]> = val
                                 .get("rk")
                                 .and_then(Value::as_str)
@@ -3640,6 +3930,79 @@ impl RoomEngine {
                             else {
                                 return cmds;
                             };
+                            if let Some(ack_v) = val.get("ack_rk_h").filter(|v| !v.is_null()) {
+                                let Some(ack_h) = ack_v
+                                    .as_str()
+                                    .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+                                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                                else {
+                                    return cmds;
+                                };
+                                if ack_h != hash_rk(self.ephemeral_kem.public_bytes()) {
+                                    if !was_verified {
+                                        self.maybe_send_hello_req(&from, now_ms, rng, &mut cmds);
+                                    }
+                                    return cmds;
+                                }
+                            }
+                            let rk_hash = hash_rk(&rk);
+                            if self
+                                .peers
+                                .get(&from)
+                                .is_some_and(|p| p.retired_rks.contains(&rk_hash))
+                            {
+                                return cmds;
+                            }
+                            let mut floor_only_update = false;
+                            if was_verified {
+                                let Some(s) = seq else {
+                                    return cmds;
+                                };
+                                let max_floor = max_plausible_key_floor(now_ms);
+                                let cur_skey_gen = self.outbound_skey.gen();
+                                let cur_dskey_gen = self.next_dskey_gen;
+                                let precheck_ok = self.peers.get(&from).is_some_and(|p| {
+                                    if is_reply && p.rk == Some(rk) {
+                                        let want_floor = !p.applied_skey_floor
+                                            && s > p.max_hello_seq_for_rk
+                                            && p.last_rehello_ms.is_none_or(|t| {
+                                                now_ms.saturating_sub(t) >= REHELLO_COOLDOWN_MS
+                                            })
+                                            && (val
+                                                .get("skey_floor")
+                                                .and_then(Value::as_u64)
+                                                .is_some_and(|fs| fs >= cur_skey_gen && fs <= max_floor)
+                                                || val
+                                                    .get("dskey_floor")
+                                                    .and_then(Value::as_u64)
+                                                    .is_some_and(|fd| {
+                                                        fd <= max_floor
+                                                            && (fd > cur_dskey_gen
+                                                                || p.outbound_dskey
+                                                                    .as_ref()
+                                                                    .is_some_and(|d| d.gen() <= fd))
+                                                    }));
+                                        if want_floor {
+                                            floor_only_update = true;
+                                            return true;
+                                        }
+                                        return false;
+                                    }
+                                    if p.last_rehello_ms.is_some_and(|t| {
+                                        now_ms.saturating_sub(t) < REHELLO_COOLDOWN_MS
+                                    }) {
+                                        return false;
+                                    }
+                                    if p.rk == Some(rk) {
+                                        s > p.max_hello_seq_for_rk
+                                    } else {
+                                        s >= 1
+                                    }
+                                });
+                                if !precheck_ok {
+                                    return cmds;
+                                }
+                            }
                             let (id_keys, id_fp, del_info, del_cert_hash, pub_keys) = match val.get("id") {
                                 Some(v) if !v.is_null() => {
                                     let Ok(a) =
@@ -3686,100 +4049,277 @@ impl RoomEngine {
                                 }
                                 _ => (None, None, None, None, None),
                             };
-                            let Some(peer_expected) =
-                                self.peers.get(&from).map(|p| p.expected_identity.clone())
-                            else {
+                            let raw_floor_skey = val.get("skey_floor").and_then(Value::as_u64);
+                            let raw_floor_dskey = val.get("dskey_floor").and_then(Value::as_u64);
+                            let mut hsig_verified = false;
+                            if let Some(hsig_val) = val.get("hsig").filter(|v| !v.is_null()) {
+                                let (Some((ed_pub, mldsa_pub)), Some(s)) = (id_keys, seq) else {
+                                    return cmds;
+                                };
+                                let (Some(ed_sig), Some(mldsa_sig)) = (
+                                    hsig_val.get("ed_sig").and_then(Value::as_str),
+                                    hsig_val.get("mldsa_sig").and_then(Value::as_str),
+                                ) else {
+                                    return cmds;
+                                };
+                                let hsig = SkeyIdentitySig {
+                                    ed_sig: ed_sig.to_string(),
+                                    mldsa_sig: mldsa_sig.to_string(),
+                                };
+                                if !verify_hello_session_sig(
+                                    &self.cfg,
+                                    &self.room_id,
+                                    &from,
+                                    &self.self_peer_id,
+                                    &rk,
+                                    &ctrl_cn,
+                                    s,
+                                    is_reply,
+                                    raw_floor_skey.unwrap_or(0),
+                                    raw_floor_dskey.unwrap_or(0),
+                                    &ed_pub,
+                                    &mldsa_pub,
+                                    &hsig,
+                                ) {
+                                    return cmds;
+                                }
+                                hsig_verified = true;
+                            } else if was_verified && id_fp.is_some() {
                                 return cmds;
-                            };
-                            if let Some(ref expected) = peer_expected {
-                                if id_fp.as_ref() != Some(expected) {
-                                    return cmds;
-                                }
                             }
-                            let victim_id = if self.peers.values().filter(|p| p.verified).count()
-                                >= MAX_VERIFIED_PEERS
-                            {
-                                let trusted_newcomer = id_fp.as_ref().is_some_and(|fp| {
-                                    self.revocations.is_pinned_or_local(&fp.hex)
-                                        || peer_expected.as_ref() == Some(fp)
-                                });
-                                if !trusted_newcomer {
+                            if was_verified {
+                                let Some(s) = seq else {
+                                    return cmds;
+                                };
+                                if floor_only_update {
+                                    let max_floor = max_plausible_key_floor(now_ms);
+                                    let same_id = self
+                                        .peers
+                                        .get(&from)
+                                        .is_some_and(|p| {
+                                            p.identity == id_fp
+                                                && p.rk == Some(rk)
+                                                && !p.applied_skey_floor
+                                        });
+                                    if !same_id || (id_fp.is_some() && !hsig_verified) {
+                                        return cmds;
+                                    }
+                                    let mut need_rot = false;
+                                    if let Some(peer) = self.peers.get_mut(&from) {
+                                        peer.applied_skey_floor = true;
+                                        peer.last_rehello_ms = Some(now_ms);
+                                        peer.max_hello_seq_for_rk =
+                                            peer.max_hello_seq_for_rk.max(s);
+                                        if let Some(fd) = raw_floor_dskey {
+                                            if fd <= max_floor {
+                                                self.next_dskey_gen = self.next_dskey_gen.max(fd);
+                                                if peer
+                                                    .outbound_dskey
+                                                    .as_ref()
+                                                    .is_some_and(|d| d.gen() <= fd)
+                                                {
+                                                    peer.outbound_dskey = None;
+                                                    peer.dskey_sent_epoch = None;
+                                                }
+                                            }
+                                        }
+                                        if let Some(fs) = raw_floor_skey {
+                                            let cur_gen = self.outbound_skey.gen();
+                                            if fs >= cur_gen && fs <= max_floor {
+                                                self.next_skey_gen = self.next_skey_gen.max(fs);
+                                                need_rot = true;
+                                            }
+                                        }
+                                    }
+                                    if need_rot {
+                                        self.rotate_skey_with_reason(now_ms, rng, true, &mut cmds);
+                                    }
                                     return cmds;
                                 }
-                                let victim = self
-                                    .peers
-                                    .iter()
-                                    .filter(|(pid, p)| {
-                                        pid.as_str() != from.as_str()
-                                            && p.verified
-                                            && p.identity.is_none()
-                                    })
-                                    .min_by_key(|(_, p)| (p.dc_open, p.first_seen_ms))
-                                    .map(|(pid, _)| pid.clone())
-                                    .or_else(|| {
-                                        self.peers
+                                let ok_reset = self.peers.get(&from).is_some_and(|p| {
+                                    if p.identity != id_fp {
+                                        return false;
+                                    }
+                                    if p.last_rehello_ms.is_some_and(|t| {
+                                        now_ms.saturating_sub(t) < REHELLO_COOLDOWN_MS
+                                    }) {
+                                        return false;
+                                    }
+                                    if p.rk == Some(rk) {
+                                        s > p.max_hello_seq_for_rk
+                                    } else {
+                                        s >= 1 && !p.retired_rks.contains(&rk_hash)
+                                    }
+                                });
+                                if !ok_reset {
+                                    return cmds;
+                                }
+                                if let Some(ref fp) = id_fp {
+                                    let mut active = self.active_peer_roots();
+                                    active.insert(fp.hex.clone());
+                                    if !matches!(
+                                        self.revocations.observe_root_protecting(&fp.hex, &active),
+                                        Ok(true)
+                                    ) {
+                                        return cmds;
+                                    }
+                                }
+                                self.reset_verified_peer_session(
+                                    &from, rk, s, now_ms, rng, &mut cmds,
+                                );
+                            } else {
+                                let Some(peer_expected) =
+                                    self.peers.get(&from).map(|p| p.expected_identity.clone())
+                                else {
+                                    return cmds;
+                                };
+                                if let Some(ref expected) = peer_expected {
+                                    if id_fp.as_ref() != Some(expected) {
+                                        return cmds;
+                                    }
+                                }
+                                let victim_id =
+                                    if self.peers.values().filter(|p| p.verified).count()
+                                        >= MAX_VERIFIED_PEERS
+                                    {
+                                        let trusted_newcomer = id_fp.as_ref().is_some_and(|fp| {
+                                            self.revocations.is_pinned_or_local(&fp.hex)
+                                                || peer_expected.as_ref() == Some(fp)
+                                        });
+                                        if !trusted_newcomer {
+                                            return cmds;
+                                        }
+                                        let victim = self
+                                            .peers
                                             .iter()
                                             .filter(|(pid, p)| {
                                                 pid.as_str() != from.as_str()
                                                     && p.verified
-                                                    && !p.identity.as_ref().is_some_and(|fp| {
-                                                        self.revocations
-                                                            .is_pinned_or_local(&fp.hex)
-                                                    })
-                                                    && p.expected_identity.is_none()
+                                                    && p.identity.is_none()
                                             })
                                             .min_by_key(|(_, p)| (p.dc_open, p.first_seen_ms))
                                             .map(|(pid, _)| pid.clone())
-                                    });
-                                if victim.is_none() {
-                                    return cmds;
+                                            .or_else(|| {
+                                                self.peers
+                                                    .iter()
+                                                    .filter(|(pid, p)| {
+                                                        pid.as_str() != from.as_str()
+                                                            && p.verified
+                                                            && !p.identity.as_ref().is_some_and(
+                                                                |fp| {
+                                                                    self.revocations
+                                                                        .is_pinned_or_local(&fp.hex)
+                                                                },
+                                                            )
+                                                            && p.expected_identity.is_none()
+                                                    })
+                                                    .min_by_key(|(_, p)| {
+                                                        (p.dc_open, p.first_seen_ms)
+                                                    })
+                                                    .map(|(pid, _)| pid.clone())
+                                            });
+                                        if victim.is_none() {
+                                            return cmds;
+                                        }
+                                        victim
+                                    } else {
+                                        None
+                                    };
+                                if let Some(ref fp) = id_fp {
+                                    let mut active = self.active_peer_roots();
+                                    active.insert(fp.hex.clone());
+                                    if !matches!(
+                                        self.revocations.observe_root_protecting(&fp.hex, &active),
+                                        Ok(true)
+                                    ) {
+                                        return cmds;
+                                    }
                                 }
-                                victim
-                            } else {
-                                None
-                            };
-                            if let Some(ref fp) = id_fp {
-                                let mut active = self.active_peer_roots();
-                                active.insert(fp.hex.clone());
-                                if !matches!(
-                                    self.revocations.observe_root_protecting(&fp.hex, &active),
-                                    Ok(true)
-                                ) {
-                                    return cmds;
-                                }
-                            }
-                            if let Some(vid) = victim_id {
-                                if let Some(vp) = self.peers.remove(&vid) {
-                                    if vp.dc_created_relay_only.is_some() || vp.dc_open {
-                                        cmds.push(RoomCommand::ClosePeerConnection {
+                                if let Some(vid) = victim_id {
+                                    if let Some(vp) = self.peers.remove(&vid) {
+                                        if vp.dc_created_relay_only.is_some() || vp.dc_open {
+                                            cmds.push(RoomCommand::ClosePeerConnection {
+                                                peer_id: vid.clone(),
+                                            });
+                                        }
+                                        cmds.push(RoomCommand::EmitPeerLeft {
                                             peer_id: vid.clone(),
                                         });
+                                        self.record_departed_floor(vid.clone(), vp);
                                     }
-                                    cmds.push(RoomCommand::EmitPeerLeft {
-                                        peer_id: vid.clone(),
-                                    });
-                                    self.record_departed_floor(vid.clone(), vp);
+                                    self.unverified_order.retain(|u| u != &vid);
+                                    self.rotate_skey_with_reason(now_ms, rng, true, &mut cmds);
                                 }
-                                self.unverified_order.retain(|u| u != &vid);
-                                self.rotate_skey_with_reason(now_ms, rng, true, &mut cmds);
                             }
+                            let (floor_skey, floor_dskey) =
+                                if id_fp.is_some() && !hsig_verified {
+                                    (None, None)
+                                } else {
+                                    (raw_floor_skey, raw_floor_dskey)
+                                };
                             let Some(peer) = self.peers.get_mut(&from) else {
                                 return cmds;
                             };
                             peer.verified = true;
+                            if id_fp.is_none() || hsig_verified {
+                                if let Some(s) = seq {
+                                    if peer.rk == Some(rk) {
+                                        peer.max_hello_seq_for_rk =
+                                            peer.max_hello_seq_for_rk.max(s);
+                                    } else {
+                                        peer.max_hello_seq_for_rk = s;
+                                    }
+                                }
+                            }
                             peer.rk = Some(rk);
                             peer.identity_keys = id_keys;
                             peer.peer_public_keys = pub_keys;
                             peer.identity = id_fp.clone();
                             peer.delegation = del_info.clone();
                             peer.delegation_cert_hash = del_cert_hash;
+                            let need_floor_rotate = if !peer.applied_skey_floor {
+                                let has_floor = floor_skey.unwrap_or(0) > 0
+                                    || floor_dskey.unwrap_or(0) > 0;
+                                if has_floor {
+                                    peer.applied_skey_floor = true;
+                                }
+                                let max_floor = max_plausible_key_floor(now_ms);
+                                if let Some(fd) = floor_dskey {
+                                    if fd <= max_floor {
+                                        self.next_dskey_gen = self.next_dskey_gen.max(fd);
+                                        if peer
+                                            .outbound_dskey
+                                            .as_ref()
+                                            .is_some_and(|d| d.gen() <= fd)
+                                        {
+                                            peer.outbound_dskey = None;
+                                            peer.dskey_sent_epoch = None;
+                                        }
+                                    }
+                                }
+                                if let Some(fs) = floor_skey {
+                                    let cur_gen = self.outbound_skey.gen();
+                                    if fs >= cur_gen && fs <= max_floor {
+                                        self.next_skey_gen = self.next_skey_gen.max(fs);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
                             self.unverified_order.retain(|u| u != &from);
                             cmds.push(RoomCommand::EmitPeerVerified {
                                 peer_id: from.clone(),
                                 identity: id_fp,
                                 delegation: del_info,
                             });
-                            if self.media_key_exported
+                            if need_floor_rotate {
+                                self.rotate_skey_with_reason(now_ms, rng, true, &mut cmds);
+                            } else if self.media_key_exported
                                 || (self.media_enabled && self.outbound_skey.counter() > 0)
                             {
                                 self.rotate_skey_with_reason(now_ms, rng, false, &mut cmds);
@@ -3803,11 +4343,16 @@ impl RoomEngine {
                         }
                         "skey" | "dskey" | "key_req" => {
                             if !was_verified {
+                                self.maybe_send_hello_req(&from, now_ms, rng, &mut cmds);
                                 return cmds;
                             }
                             self.handle_verified_key_control(&from, val, now_ms, rng, &mut cmds);
                         }
                         "offer" => {
+                            if !was_verified {
+                                self.maybe_send_hello_req(&from, now_ms, rng, &mut cmds);
+                                return cmds;
+                            }
                             if self.is_offerer(&from) {
                                 return cmds;
                             }
@@ -3890,6 +4435,10 @@ impl RoomEngine {
                             });
                         }
                         "answer" => {
+                            if !was_verified {
+                                self.maybe_send_hello_req(&from, now_ms, rng, &mut cmds);
+                                return cmds;
+                            }
                             if !self.peer_can_attempt_webrtc(&from) || !self.is_offerer(&from) {
                                 return cmds;
                             }
@@ -3923,6 +4472,10 @@ impl RoomEngine {
                             });
                         }
                         "ice" => {
+                            if !was_verified {
+                                self.maybe_send_hello_req(&from, now_ms, rng, &mut cmds);
+                                return cmds;
+                            }
                             if !self.peer_can_attempt_webrtc(&from) {
                                 return cmds;
                             }
@@ -3966,6 +4519,7 @@ impl RoomEngine {
                         }
                         "media_sig" => {
                             if !was_verified {
+                                self.maybe_send_hello_req(&from, now_ms, rng, &mut cmds);
                                 return cmds;
                             }
                             let policy = self.peer_media_rtc_policy(&from, now_ms);
@@ -3987,6 +4541,7 @@ impl RoomEngine {
                         }
                         "restart" => {
                             if !was_verified {
+                                self.maybe_send_hello_req(&from, now_ms, rng, &mut cmds);
                                 return cmds;
                             }
                             let ask = val.get("ask").and_then(Value::as_bool).unwrap_or(false);
@@ -4779,6 +5334,25 @@ impl RoomEngine {
                         self.record_departed_floor(id.clone(), p);
                     }
                     self.unverified_order.retain(|u| u != &id);
+                }
+
+                let retry_hellos: Vec<String> = self
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| {
+                        !p.verified
+                            && p.hello_retry_count < MAX_HELLO_RETRIES
+                            && now_ms.saturating_sub(p.last_hello_sent_ms)
+                                >= HELLO_RETRY_INTERVAL_MS
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in retry_hellos {
+                    if let Some(p) = self.peers.get_mut(&id) {
+                        p.hello_retry_count = p.hello_retry_count.saturating_add(1);
+                    }
+                    self.send_hello_to(&id, true, now_ms, rng, &mut cmds);
+                    self.maybe_send_hello_req(&id, now_ms, rng, &mut cmds);
                 }
 
                 let peer_ids: Vec<String> = self.peers.keys().cloned().collect();
@@ -6381,5 +6955,816 @@ mod tests {
             RoomCommand::EmitMessage { payload, .. } => payload == &json!({ "n": 0 }),
             _ => false,
         }));
+    }
+
+    fn deliver_ws(
+        cmds: Vec<RoomCommand>,
+        from_id: &str,
+        target: &mut RoomEngine,
+        now_ms: u64,
+        rng: &mut dyn EntropySource,
+    ) -> Vec<RoomCommand> {
+        let mut out = Vec::new();
+        for c in cmds {
+            if let RoomCommand::SendWsSignal { to, payload } = c {
+                if to == target.self_peer_id {
+                    out.extend(target.handle_input(
+                        now_ms,
+                        rng,
+                        RoomInput::WsSignal {
+                            from: from_id.to_string(),
+                            payload,
+                        },
+                    ));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn silent_reconnect_same_peer_id_resets_session_and_recovers_both_directions() {
+        let cfg = NamespaceConfig::new("cover-ns/v1").unwrap();
+        let secret = RoomSecret::from_bytes(vec![0x51u8; 32]).unwrap();
+        let mut rng_a = TestRng(0x111);
+        let mut rng_b = TestRng(0x222);
+        let pid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let pid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let id_a_seed = [0x33u8; 32];
+        let id_b_seed = [0x44u8; 32];
+        let id_a1 = HybridIdentity::from_seed(&id_a_seed, &cfg);
+        let id_b = HybridIdentity::from_seed(&id_b_seed, &cfg);
+
+        let mut a1 = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            Some(id_a1),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_a,
+        )
+        .unwrap();
+        let mut b = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_b.clone(),
+            Some(id_b),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_b,
+        )
+        .unwrap();
+
+        let ca = a1.handle_input(
+            1_000,
+            &mut rng_a,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_b.clone()],
+            },
+        );
+        let cb = b.handle_input(
+            1_000,
+            &mut rng_b,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_a.clone()],
+            },
+        );
+        let b_out1 = deliver_ws(ca, &pid_a, &mut b, 1_010, &mut rng_b);
+        let a_out1 = deliver_ws(cb, &pid_b, &mut a1, 1_010, &mut rng_a);
+        let _ = deliver_ws(b_out1, &pid_b, &mut a1, 1_020, &mut rng_a);
+        let _ = deliver_ws(a_out1, &pid_a, &mut b, 1_020, &mut rng_b);
+        assert!(b.verified_peers().contains(&pid_a));
+        assert!(a1.verified_peers().contains(&pid_b));
+        // Part A: Same-RoomEngine silent reconnect (A1 loses socket, sees empty roster then B again,
+        // keeping the same rk with higher seq; B sees NO peer-left).
+        let old_b_epoch_a1 = b.outbound_skey.epoch();
+        let _ = a1.handle_input(
+            1_500,
+            &mut rng_a,
+            RoomInput::RosterUpdate { peers: vec![] },
+        );
+        let a1_rejoin = a1.handle_input(
+            1_510,
+            &mut rng_a,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_b.clone()],
+            },
+        );
+        let b_reset_a1 = deliver_ws(a1_rejoin, &pid_a, &mut b, 1_520, &mut rng_b);
+        assert!(b_reset_a1
+            .iter()
+            .any(|c| matches!(c, RoomCommand::EmitPeerLeft { peer_id } if peer_id == &pid_a)));
+        assert!(b_reset_a1
+            .iter()
+            .any(|c| matches!(c, RoomCommand::EmitPeerVerified { peer_id, .. } if peer_id == &pid_a)));
+        assert_ne!(b.outbound_skey.epoch(), old_b_epoch_a1);
+        let a1_after = deliver_ws(b_reset_a1, &pid_b, &mut a1, 1_530, &mut rng_a);
+        assert!(a1.verified_peers().contains(&pid_b));
+        let _ = deliver_ws(a1_after, &pid_a, &mut b, 1_540, &mut rng_b);
+
+        let a1_msg = a1.handle_input(
+            1_550,
+            &mut rng_a,
+            RoomInput::SendJson {
+                payload: json!({ "dir": "a1->b" }),
+            },
+        );
+        let b_got_a1 = deliver_ws(a1_msg, &pid_a, &mut b, 1_560, &mut rng_b);
+        assert!(b_got_a1.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitMessage { from, payload } if from == &pid_a && payload == &json!({ "dir": "a1->b" })
+        )));
+        let b_msg_a1 = b.handle_input(
+            1_570,
+            &mut rng_b,
+            RoomInput::SendJson {
+                payload: json!({ "dir": "b->a1" }),
+            },
+        );
+        let a1_got_b = deliver_ws(b_msg_a1, &pid_b, &mut a1, 1_580, &mut rng_a);
+        assert!(a1_got_b.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitMessage { from, payload } if from == &pid_b && payload == &json!({ "dir": "b->a1" })
+        )));
+
+        // Seed direct sender-key state (dskey) before fresh-RoomEngine reconnect.
+        let _ = a1
+            .send_binary_to(1_600, &mut rng_a, &pid_b, b"pre-reset-a1")
+            .unwrap();
+        let b_pre_dskey = b
+            .send_binary_to(1_600, &mut rng_b, &pid_a, b"pre-reset-b")
+            .unwrap();
+        let _ = deliver_ws(b_pre_dskey, &pid_b, &mut a1, 1_610, &mut rng_a);
+
+        // Part B: A silently loses its socket and reconnects with a fresh RoomEngine under the same peer_id and identity.
+        // B receives NO peer-left from the relay (past REHELLO_COOLDOWN_MS from Part A).
+        let old_b_epoch = b.outbound_skey.epoch();
+        let id_a2 = HybridIdentity::from_seed(&id_a_seed, &cfg);
+        let mut a2 = RoomEngine::new(
+            cfg,
+            secret,
+            pid_a.clone(),
+            Some(id_a2),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            3_000,
+            &mut rng_a,
+        )
+        .unwrap();
+        let a2_join = a2.handle_input(
+            3_000,
+            &mut rng_a,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_b.clone()],
+            },
+        );
+        let b_reset_cmds = deliver_ws(a2_join, &pid_a, &mut b, 3_010, &mut rng_b);
+        assert!(b_reset_cmds
+            .iter()
+            .any(|c| matches!(c, RoomCommand::EmitPeerLeft { peer_id } if peer_id == &pid_a)));
+        assert!(b_reset_cmds
+            .iter()
+            .any(|c| matches!(c, RoomCommand::EmitPeerVerified { peer_id, .. } if peer_id == &pid_a)));
+        // B must rotate outbound_skey with purge_prior on session reset.
+        assert_ne!(b.outbound_skey.epoch(), old_b_epoch);
+
+        // Drain B's hello reply + skey into A2, then A2's skey into B.
+        let a2_after = deliver_ws(b_reset_cmds, &pid_b, &mut a2, 3_020, &mut rng_a);
+        assert!(a2.verified_peers().contains(&pid_b));
+        let _ = deliver_ws(a2_after, &pid_a, &mut b, 3_030, &mut rng_b);
+
+        // Bidirectional messages must flow cleanly.
+        let msg_ab = a2.handle_input(
+            3_040,
+            &mut rng_a,
+            RoomInput::SendJson {
+                payload: json!({ "dir": "a->b" }),
+            },
+        );
+        let recv_b = deliver_ws(msg_ab, &pid_a, &mut b, 3_050, &mut rng_b);
+        assert!(recv_b.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitMessage { from, payload } if from == &pid_a && payload == &json!({ "dir": "a->b" })
+        )));
+
+        let msg_ba = b.handle_input(
+            3_060,
+            &mut rng_b,
+            RoomInput::SendJson {
+                payload: json!({ "dir": "b->a" }),
+            },
+        );
+        let recv_a = deliver_ws(msg_ba, &pid_b, &mut a2, 3_070, &mut rng_a);
+        assert!(recv_a.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitMessage { from, payload } if from == &pid_b && payload == &json!({ "dir": "b->a" })
+        )));
+
+        // Direct binary (dskey) must also recover across silent reconnect (delivering control dskey + dc payload).
+        let _ = a2.handle_input(
+            3_080,
+            &mut rng_a,
+            RoomInput::DcOpen {
+                peer_id: pid_b.clone(),
+            },
+        );
+        let _ = b.handle_input(
+            3_080,
+            &mut rng_b,
+            RoomInput::DcOpen {
+                peer_id: pid_a.clone(),
+            },
+        );
+        let d_ab = a2
+            .send_binary_to(3_090, &mut rng_a, &pid_b, b"direct-a2->b")
+            .unwrap();
+        let mut b_dc_events = Vec::new();
+        for c in d_ab {
+            match c {
+                RoomCommand::SendWsSignal { to, payload } if to == pid_b => {
+                    b_dc_events.extend(b.handle_input(
+                        3_100,
+                        &mut rng_b,
+                        RoomInput::WsSignal {
+                            from: pid_a.clone(),
+                            payload,
+                        },
+                    ));
+                }
+                RoomCommand::SendDcBinary { to, data } if to == pid_b => {
+                    b_dc_events.extend(b.handle_input(
+                        3_100,
+                        &mut rng_b,
+                        RoomInput::DcBinary {
+                            from: pid_a.clone(),
+                            data,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+        assert!(b_dc_events.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitBinary { from, data } if from == &pid_a && data == b"direct-a2->b"
+        )));
+    }
+
+    #[test]
+    fn silent_reconnect_rehello_rejects_replay_wrong_id_and_reply_flag() {
+        let cfg = NamespaceConfig::new("cover-ns/v1").unwrap();
+        let secret = RoomSecret::from_bytes(vec![0x61u8; 32]).unwrap();
+        let mut rng_a = TestRng(0x311);
+        let mut rng_b = TestRng(0x422);
+        let pid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let pid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let pid_m = "cccccccccccccccccccccccccccccccc".to_string();
+        let id_a_seed = [0x53u8; 32];
+        let id_b_seed = [0x64u8; 32];
+        let id_evil_seed = [0x75u8; 32];
+
+        let mut a = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            Some(HybridIdentity::from_seed(&id_a_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_a,
+        )
+        .unwrap();
+        let mut b = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_b.clone(),
+            Some(HybridIdentity::from_seed(&id_b_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_b,
+        )
+        .unwrap();
+
+        let ca_to_b = a.handle_input(
+            1_000,
+            &mut rng_a,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_b.clone(), pid_m.clone()],
+            },
+        );
+        let cb_to_a = b.handle_input(
+            1_000,
+            &mut rng_b,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_a.clone()],
+            },
+        );
+        let mut a_hello_for_m = None;
+        for c in &ca_to_b {
+            if let RoomCommand::SendWsSignal { to, payload } = c {
+                if to == &pid_m {
+                    a_hello_for_m = Some(payload.clone());
+                }
+            }
+        }
+        let b_out = deliver_ws(ca_to_b, &pid_a, &mut b, 1_010, &mut rng_b);
+        let _ = deliver_ws(cb_to_a, &pid_b, &mut a, 1_010, &mut rng_a);
+        let _ = deliver_ws(b_out, &pid_b, &mut a, 1_020, &mut rng_a);
+        assert!(b.verified_peers().contains(&pid_a));
+
+        // 1) Insider M decrypts A's hello addressed to M and re-wraps it to B in a fresh conn_nonce.
+        let k_sig_a = derive_sig_key(&secret, &cfg, &pid_a).unwrap();
+        let env_m = JsonEnvelope::from_json_str(&a_hello_for_m.unwrap()).unwrap();
+        let mut replay_m = ReplayWindow::new();
+        let val_m = open_control(&cfg, &b.room_id, &pid_a, &pid_m, &k_sig_a, &env_m, &mut replay_m, 16).unwrap();
+        let mut evil_sealer = Sealer::from_rng(&mut rng_a);
+        let forged_to_b = seal_control(
+            &cfg,
+            &b.room_id,
+            &pid_a,
+            &pid_b,
+            &k_sig_a,
+            &mut evil_sealer,
+            &val_m.to_string(),
+        )
+        .unwrap()
+        .to_json_string();
+        let evs1 = b.handle_input(
+            1_500,
+            &mut rng_b,
+            RoomInput::WsSignal {
+                from: pid_a.clone(),
+                payload: forged_to_b,
+            },
+        );
+        assert!(evs1.iter().all(|c| !matches!(c, RoomCommand::EmitPeerLeft { .. })));
+
+        // 2) Wrong identity (evil seed) trying to reset A on B must be rejected.
+        let mut evil_a = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            Some(HybridIdentity::from_seed(&id_evil_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_600,
+            &mut rng_a,
+        )
+        .unwrap();
+        let evil_join = evil_a.handle_input(
+            1_600,
+            &mut rng_a,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_b.clone()],
+            },
+        );
+        let evs2 = deliver_ws(evil_join, &pid_a, &mut b, 1_610, &mut rng_b);
+        assert!(evs2.iter().all(|c| !matches!(c, RoomCommand::EmitPeerLeft { .. })));
+
+        // 3) Anonymous hello trying to downgrade identity-bound verified peer A must be rejected.
+        let mut anon_a = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            None,
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_700,
+            &mut rng_a,
+        )
+        .unwrap();
+        let anon_join = anon_a.handle_input(
+            1_700,
+            &mut rng_a,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_b.clone()],
+            },
+        );
+        let evs3 = deliver_ws(anon_join, &pid_a, &mut b, 1_710, &mut rng_b);
+        assert!(evs3.iter().all(|c| !matches!(c, RoomCommand::EmitPeerLeft { .. })));
+
+        // 4) Re-wrapped reply:true hello must never reset already-verified peer A.
+        let mut reply_cmds = Vec::new();
+        a.send_hello_to(&pid_b, true, 1_800, &mut rng_a, &mut reply_cmds);
+        let evs4 = deliver_ws(reply_cmds, &pid_a, &mut b, 1_810, &mut rng_b);
+        assert!(evs4.iter().all(|c| !matches!(c, RoomCommand::EmitPeerLeft { .. })));
+
+        // 5) Re-wrapped fresh hello from same rk with stale seq (seq=1 <= max) must be rejected.
+        let mut stale_obj: serde_json::Map<String, Value> = serde_json::Map::new();
+        stale_obj.insert("kind".to_string(), json!("hello"));
+        stale_obj.insert("rk".to_string(), json!(a.ephemeral_kem.public_b64url()));
+        stale_obj.insert("seq".to_string(), json!(1));
+        stale_obj.insert("reply".to_string(), json!(false));
+        let assertion = a.self_assertion.as_ref().unwrap().clone();
+        stale_obj.insert("id".to_string(), serde_json::to_value(&assertion).unwrap());
+        let cn = *evil_sealer.conn_nonce();
+        let hsig = a
+            .identity
+            .as_ref()
+            .unwrap()
+            .sign_hello_session(
+                &cfg,
+                &b.room_id,
+                &pid_a,
+                &pid_b,
+                a.ephemeral_kem.public_bytes(),
+                &cn,
+                1,
+                false,
+                0,
+                0,
+                &mut rng_a,
+            )
+            .unwrap();
+        stale_obj.insert("hsig".to_string(), serde_json::to_value(&hsig).unwrap());
+        let stale_env = seal_control(
+            &cfg,
+            &b.room_id,
+            &pid_a,
+            &pid_b,
+            &k_sig_a,
+            &mut evil_sealer,
+            &Value::Object(stale_obj).to_string(),
+        )
+        .unwrap()
+        .to_json_string();
+        let evs5 = b.handle_input(
+            1_900,
+            &mut rng_b,
+            RoomInput::WsSignal {
+                from: pid_a,
+                payload: stale_env,
+            },
+        );
+        assert!(evs5.iter().all(|c| !matches!(c, RoomCommand::EmitPeerLeft { .. })));
+    }
+
+    #[test]
+    fn zombie_join_hello_req_recovers_handshake() {
+        let cfg = NamespaceConfig::new("cover-ns/v1").unwrap();
+        let secret = RoomSecret::from_bytes(vec![0x71u8; 32]).unwrap();
+        let mut rng_a = TestRng(0x511);
+        let mut rng_b = TestRng(0x622);
+        let pid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let pid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let mut a = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            Some(HybridIdentity::from_seed(&[0x72u8; 32], &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_a,
+        )
+        .unwrap();
+        let id_b = HybridIdentity::from_seed(&[0x73u8; 32], &cfg);
+        let mut b = RoomEngine::new(
+            cfg,
+            secret,
+            pid_b.clone(),
+            Some(id_b),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_b,
+        )
+        .unwrap();
+
+        // A knows B and sends hello; B joins while A is temporarily dead, so B's initial hello is dropped.
+        let ca = a.handle_input(
+            1_000,
+            &mut rng_a,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_b.clone()],
+            },
+        );
+        let _cb_dropped = b.handle_input(
+            1_000,
+            &mut rng_b,
+            RoomInput::RosterUpdate {
+                peers: vec![pid_a.clone()],
+            },
+        );
+        let b_out = deliver_ws(ca, &pid_a, &mut b, 1_010, &mut rng_b);
+        assert!(b.verified_peers().contains(&pid_a));
+        assert!(!a.verified_peers().contains(&pid_b));
+        // Drop B's skey so A is still unverified after 2s, then TimerTick on A triggers retry + hello_req.
+        let _ = b_out;
+        let a_tick = a.handle_input(3_500, &mut rng_a, RoomInput::TimerTick);
+        let b_reply = deliver_ws(a_tick, &pid_a, &mut b, 3_510, &mut rng_b);
+        let a_after = deliver_ws(b_reply, &pid_b, &mut a, 3_520, &mut rng_a);
+        assert!(a.verified_peers().contains(&pid_b));
+        let _ = deliver_ws(a_after, &pid_a, &mut b, 3_530, &mut rng_b);
+
+        let msg_ba = b.handle_input(
+            3_600,
+            &mut rng_b,
+            RoomInput::SendJson {
+                payload: json!({ "ok": "zombie-recovered" }),
+            },
+        );
+        let recv_a = deliver_ws(msg_ba, &pid_b, &mut a, 3_610, &mut rng_a);
+        assert!(recv_a.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitMessage { from, payload } if from == &pid_b && payload == &json!({ "ok": "zombie-recovered" })
+        )));
+    }
+
+    #[test]
+    fn rehello_reply_with_new_rk_recovers_and_unsigned_seq_does_not_poison() {
+        let cfg = NamespaceConfig::new("cover-ns/v1").unwrap();
+        let secret = RoomSecret::from_bytes(vec![0x63u8; 32]).unwrap();
+        let mut rng_a = TestRng(0x511);
+        let mut rng_b = TestRng(0x622);
+        let mut rng_a2 = TestRng(0x733);
+        let pid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let pid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let id_a_seed = [0x81u8; 32];
+        let id_b_seed = [0x82u8; 32];
+
+        let mut a = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            Some(HybridIdentity::from_seed(&id_a_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_a,
+        )
+        .unwrap();
+        let mut b = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_b.clone(),
+            Some(HybridIdentity::from_seed(&id_b_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_b,
+        )
+        .unwrap();
+
+        let ca = a.handle_input(1_000, &mut rng_a, RoomInput::RosterUpdate { peers: vec![pid_b.clone()] });
+        let cb = b.handle_input(1_000, &mut rng_b, RoomInput::RosterUpdate { peers: vec![pid_a.clone()] });
+        let b_out = deliver_ws(ca, &pid_a, &mut b, 1_010, &mut rng_b);
+        let a_out = deliver_ws(cb, &pid_b, &mut a, 1_010, &mut rng_a);
+        let _ = deliver_ws(b_out, &pid_b, &mut a, 1_020, &mut rng_a);
+        let _ = deliver_ws(a_out, &pid_a, &mut b, 1_020, &mut rng_b);
+        assert!(b.verified_peers().contains(&pid_a));
+
+        // 1) Unsigned hello with seq = u64::MAX must NOT poison max_hello_seq_for_rk.
+        let mut a_unv = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            Some(HybridIdentity::from_seed(&id_a_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_a2,
+        )
+        .unwrap();
+        let mut b2 = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_b.clone(),
+            Some(HybridIdentity::from_seed(&id_b_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_b,
+        )
+        .unwrap();
+        b2.handle_input(1_000, &mut rng_b, RoomInput::RosterUpdate { peers: vec![pid_a.clone()] });
+        let a_unsigned = a_unv.handle_input(1_000, &mut rng_a2, RoomInput::RosterUpdate { peers: vec![pid_b.clone()] });
+        let k_sig_a = derive_sig_key(&secret, &cfg, &pid_a).unwrap();
+        let mut poisoned_cmds = Vec::new();
+        for c in a_unsigned {
+            if let RoomCommand::SendWsSignal { to, payload } = c {
+                let env = JsonEnvelope::from_json_str(&payload).unwrap();
+                let mut rw = ReplayWindow::new();
+                if let Some(mut v) = open_control(&cfg, &b2.room_id, &pid_a, &to, &k_sig_a, &env, &mut rw, 16) {
+                    if v.get("kind").and_then(Value::as_str) == Some("hello") {
+                        v["seq"] = json!(u64::MAX);
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.remove("hsig");
+                        }
+                        let mut sealer = Sealer::new([0x33u8; 4]);
+                        let sealed = seal_control(&cfg, &b2.room_id, &pid_a, &to, &k_sig_a, &mut sealer, &v.to_string()).unwrap();
+                        poisoned_cmds.push(RoomCommand::SendWsSignal { to, payload: sealed.to_json_string() });
+                    }
+                }
+            }
+        }
+        assert!(!poisoned_cmds.is_empty());
+        let _ = deliver_ws(poisoned_cmds, &pid_a, &mut b2, 2_510, &mut rng_b);
+        assert!(b2.peers.get(&pid_a).is_some_and(|p| p.verified && p.max_hello_seq_for_rk < u64::MAX));
+
+        // 2) Fresh engine A2 (new rk, same peer_id + identity) loses its reply:false hello,
+        //    so B only receives A2's reply:true retry hello with the new rk.
+        let mut a2 = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            Some(HybridIdentity::from_seed(&id_a_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            3_000,
+            &mut rng_a2,
+        )
+        .unwrap();
+        let _dropped_initial = a2.handle_input(
+            3_000,
+            &mut rng_a2,
+            RoomInput::RosterUpdate { peers: vec![pid_b.clone()] },
+        );
+        let a2_retry = a2.handle_input(5_500, &mut rng_a2, RoomInput::TimerTick);
+        // Keep only the retry hello (reply:true), drop any hello_req so we test the reply:true path directly.
+        let mut reply_hellos = Vec::new();
+        for c in a2_retry {
+            if let RoomCommand::SendWsSignal { to, payload } = c {
+                let env = JsonEnvelope::from_json_str(&payload).unwrap();
+                let mut rw = ReplayWindow::new();
+                if let Some(v) = open_control(&cfg, &b.room_id, &pid_a, &to, &k_sig_a, &env, &mut rw, 16) {
+                    if v.get("kind").and_then(Value::as_str) == Some("hello")
+                        && v.get("reply").and_then(Value::as_bool) == Some(true)
+                    {
+                        reply_hellos.push(RoomCommand::SendWsSignal { to, payload });
+                    }
+                }
+            }
+        }
+        assert!(!reply_hellos.is_empty());
+        let b_after = deliver_ws(reply_hellos, &pid_a, &mut b, 5_510, &mut rng_b);
+        assert!(b_after.iter().any(|c| matches!(c, RoomCommand::EmitPeerLeft { peer_id } if peer_id == &pid_a)));
+        assert!(b_after.iter().any(|c| matches!(c, RoomCommand::EmitPeerVerified { peer_id, .. } if peer_id == &pid_a)));
+        let _ = deliver_ws(b_after, &pid_b, &mut a2, 5_520, &mut rng_a2);
+
+        let ba = b.handle_input(5_600, &mut rng_b, RoomInput::SendJson { payload: json!({ "ok": "reply-rk-reset" }) });
+        let recv_a2 = deliver_ws(ba, &pid_b, &mut a2, 5_610, &mut rng_a2);
+        assert!(recv_a2.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitMessage { from, payload } if from == &pid_b && payload == &json!({ "ok": "reply-rk-reset" })
+        )));
+    }
+
+    #[test]
+    fn hello_req_with_stale_rk_forces_rehello_and_syncs_floor_both_directions() {
+        let cfg = NamespaceConfig::new("cover-ns/v1").unwrap();
+        let secret = RoomSecret::from_bytes(vec![0x64u8; 32]).unwrap();
+        let mut rng_a = TestRng(0x711);
+        let mut rng_b = TestRng(0x822);
+        let mut rng_a2 = TestRng(0x933);
+        let pid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let pid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let id_a_seed = [0x91u8; 32];
+        let id_b_seed = [0x92u8; 32];
+
+        let mut a1 = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            Some(HybridIdentity::from_seed(&id_a_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_a,
+        )
+        .unwrap();
+        let mut b = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_b.clone(),
+            Some(HybridIdentity::from_seed(&id_b_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            1_000,
+            &mut rng_b,
+        )
+        .unwrap();
+
+        let ca = a1.handle_input(1_000, &mut rng_a, RoomInput::RosterUpdate { peers: vec![pid_b.clone()] });
+        let cb = b.handle_input(1_000, &mut rng_b, RoomInput::RosterUpdate { peers: vec![pid_a.clone()] });
+        let b_out = deliver_ws(ca, &pid_a, &mut b, 1_010, &mut rng_b);
+        let a_out = deliver_ws(cb, &pid_b, &mut a1, 1_010, &mut rng_a);
+        let _ = deliver_ws(b_out, &pid_b, &mut a1, 1_020, &mut rng_a);
+        let _ = deliver_ws(a_out, &pid_a, &mut b, 1_020, &mut rng_b);
+        assert!(b.verified_peers().contains(&pid_a));
+
+        // Advance A1's skey generation so B holds a non-zero min_skey_gen floor.
+        for g in 0..3 {
+            let rot = a1.handle_input(1_100 + g * 10, &mut rng_a, RoomInput::SendJson { payload: json!({ "n": g }) });
+            let _ = deliver_ws(rot, &pid_a, &mut b, 1_105 + g * 10, &mut rng_b);
+        }
+
+        // Fresh A2 (same peer_id + identity, new rk2) loses its initial hello(reply:false).
+        let mut a2 = RoomEngine::new(
+            cfg.clone(),
+            secret.clone(),
+            pid_a.clone(),
+            Some(HybridIdentity::from_seed(&id_a_seed, &cfg)),
+            IpPrivacy::WsOnly,
+            false,
+            RoomLimits::default(),
+            2_500,
+            &mut rng_a2,
+        )
+        .unwrap();
+        let _dropped = a2.handle_input(2_500, &mut rng_a2, RoomInput::RosterUpdate { peers: vec![pid_b.clone()] });
+
+        // B sends a control frame (skey rotation) to A2 before A2's 2s retry tick -> A2 sends hello + hello_req(rk_h=rk2).
+        let mut b_skey = Vec::new();
+        b.rotate_skey_with_reason(2_600, &mut rng_b, false, &mut b_skey);
+        let a2_req = deliver_ws(b_skey, &pid_b, &mut a2, 2_610, &mut rng_a2);
+        // Simulate B receiving hello_req ONLY (drop A2's bundled hello first).
+        let k_sig_a = derive_sig_key(&secret, &cfg, &pid_a).unwrap();
+        let mut only_req = Vec::new();
+        for c in &a2_req {
+            if let RoomCommand::SendWsSignal { to, payload } = c {
+                let env = JsonEnvelope::from_json_str(payload).unwrap();
+                let mut rw = ReplayWindow::new();
+                if let Some(v) = open_control(&cfg, &b.room_id, &pid_a, to, &k_sig_a, &env, &mut rw, 16) {
+                    if v.get("kind").and_then(Value::as_str) == Some("hello_req") {
+                        only_req.push(c.clone());
+                    }
+                }
+            }
+        }
+        assert!(!only_req.is_empty());
+        let b_resp = deliver_ws(only_req, &pid_a, &mut b, 2_620, &mut rng_b);
+        let a2_after_req = deliver_ws(b_resp, &pid_b, &mut a2, 2_630, &mut rng_a2);
+        // A2 must NOT have prematurely verified B on the mismatched rk_h!
+        assert!(!a2.verified_peers().contains(&pid_b));
+        let _ = a2_after_req;
+
+        // Now A2's retry tick fires after cooldown; both sides converge with rk2 and post-reset floor.
+        let a2_retry = a2.handle_input(5_000, &mut rng_a2, RoomInput::TimerTick);
+        let b_after = deliver_ws(a2_retry, &pid_a, &mut b, 5_010, &mut rng_b);
+        let a2_final = deliver_ws(b_after, &pid_b, &mut a2, 5_020, &mut rng_a2);
+        let _ = deliver_ws(a2_final, &pid_a, &mut b, 5_030, &mut rng_b);
+        assert!(b.verified_peers().contains(&pid_a));
+        assert!(a2.verified_peers().contains(&pid_b));
+
+        // Verify BOTH B -> A2 AND A2 -> B decrypt cleanly (including post-reset skey floor).
+        let ba = b.handle_input(5_100, &mut rng_b, RoomInput::SendJson { payload: json!({ "dir": "b->a2" }) });
+        let recv_a2 = deliver_ws(ba, &pid_b, &mut a2, 5_110, &mut rng_a2);
+        assert!(recv_a2.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitMessage { from, payload } if from == &pid_b && payload == &json!({ "dir": "b->a2" })
+        )));
+        let ab = a2.handle_input(5_120, &mut rng_a2, RoomInput::SendJson { payload: json!({ "dir": "a2->b" }) });
+        let recv_b = deliver_ws(ab, &pid_a, &mut b, 5_130, &mut rng_b);
+        assert!(recv_b.iter().any(|c| matches!(
+            c,
+            RoomCommand::EmitMessage { from, payload } if from == &pid_a && payload == &json!({ "dir": "a2->b" })
+        )));
+
+        // Forged undecryptable skey from an insider must NOT emit EmitPeerLeft on either peer.
+        let k_sig_b = derive_sig_key(&secret, &cfg, &pid_b).unwrap();
+        let mut bad_sealer = Sealer::new([0x44u8; 4]);
+        let forged_skey = json!({
+            "kind": "skey",
+            "gen": 999,
+            "counter": 0,
+            "purge_prior": false,
+            "kem_ct": URL_SAFE_NO_PAD.encode([0xabu8; 32]),
+            "wrapped_key": URL_SAFE_NO_PAD.encode([0xcdu8; 32]),
+            "epoch": STANDARD.encode([1u8, 2, 3, 4]),
+        });
+        let forged_env = seal_control(&cfg, &b.room_id, &pid_b, &pid_a, &k_sig_b, &mut bad_sealer, &forged_skey.to_string()).unwrap();
+        let a2_on_forged = deliver_ws(
+            vec![RoomCommand::SendWsSignal { to: pid_a.clone(), payload: forged_env.to_json_string() }],
+            &pid_b,
+            &mut a2,
+            6_500,
+            &mut rng_a2,
+        );
+        assert!(!a2_on_forged.iter().any(|c| matches!(c, RoomCommand::EmitPeerLeft { .. })));
+        let b_on_forged_reply = deliver_ws(a2_on_forged, &pid_a, &mut b, 6_510, &mut rng_b);
+        assert!(!b_on_forged_reply.iter().any(|c| matches!(c, RoomCommand::EmitPeerLeft { .. })));
     }
 }

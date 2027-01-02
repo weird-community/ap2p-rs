@@ -614,6 +614,84 @@ impl HybridIdentity {
         self.assert_for_room_deterministic(cfg, room_id, peer_id, rk, &sign_seed)
     }
 
+    fn sign_dual_sig(
+        &self,
+        msg: &[u8; 32],
+        mldsa_sign_seed: &[u8; 32],
+    ) -> Result<SkeyIdentitySig, CoreError> {
+        let ed_sig = ed25519_sign(&self.ed_seed, msg);
+        let mldsa_sig = mldsa65_sign_with_seed(&self.mldsa_seed, mldsa_sign_seed, msg)?;
+        Ok(SkeyIdentitySig {
+            ed_sig: STANDARD.encode(ed_sig),
+            mldsa_sig: STANDARD.encode(mldsa_sig),
+        })
+    }
+
+    /// Dual-signs a `"hello"` message bound to
+    /// `(room_id, from, to, rk, conn_nonce, seq, reply, skey_floor, dskey_floor)`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn sign_hello_session_deterministic(
+        &self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        rk: &[u8; XWING_PUB_LEN],
+        conn_nonce: &[u8; 16],
+        seq: u64,
+        reply: bool,
+        skey_floor: u64,
+        dskey_floor: u64,
+        mldsa_sign_seed: &[u8; 32],
+    ) -> Result<SkeyIdentitySig, CoreError> {
+        let msg = hello_session_binding_msg(
+            cfg,
+            room_id,
+            from,
+            to,
+            rk,
+            conn_nonce,
+            seq,
+            reply,
+            skey_floor,
+            dskey_floor,
+        );
+        self.sign_dual_sig(&msg, mldsa_sign_seed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_hello_session(
+        &self,
+        cfg: &NamespaceConfig,
+        room_id: &str,
+        from: &str,
+        to: &str,
+        rk: &[u8; XWING_PUB_LEN],
+        conn_nonce: &[u8; 16],
+        seq: u64,
+        reply: bool,
+        skey_floor: u64,
+        dskey_floor: u64,
+        rng: &mut dyn EntropySource,
+    ) -> Result<SkeyIdentitySig, CoreError> {
+        let mut sign_seed = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut sign_seed[..]);
+        self.sign_hello_session_deterministic(
+            cfg,
+            room_id,
+            from,
+            to,
+            rk,
+            conn_nonce,
+            seq,
+            reply,
+            skey_floor,
+            dskey_floor,
+            &sign_seed,
+        )
+    }
+
     /// Dual-signs a Sender Key epoch `(epoch, gen, counter, spk)` to bind it to this identity.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_skey_deterministic(
@@ -628,12 +706,7 @@ impl HybridIdentity {
         mldsa_sign_seed: &[u8; 32],
     ) -> Result<SkeyIdentitySig, CoreError> {
         let msg = skey_identity_binding_msg(cfg, room_id, peer_id, epoch, gen, counter, spk);
-        let ed_sig = ed25519_sign(&self.ed_seed, &msg);
-        let mldsa_sig = mldsa65_sign_with_seed(&self.mldsa_seed, mldsa_sign_seed, &msg)?;
-        Ok(SkeyIdentitySig {
-            ed_sig: STANDARD.encode(ed_sig),
-            mldsa_sig: STANDARD.encode(mldsa_sig),
-        })
+        self.sign_dual_sig(&msg, mldsa_sign_seed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -766,6 +839,35 @@ pub fn identity_delegated_binding_msg(
         peer_id.as_bytes(),
         rk,
         cert_hash,
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn hello_session_binding_msg(
+    cfg: &NamespaceConfig,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    rk: &[u8; XWING_PUB_LEN],
+    conn_nonce: &[u8; 16],
+    seq: u64,
+    reply: bool,
+    skey_floor: u64,
+    dskey_floor: u64,
+) -> [u8; 32] {
+    transcript_hash(&[
+        cfg.namespace().as_bytes(),
+        b"hello-session/v1",
+        room_id.as_bytes(),
+        from.as_bytes(),
+        to.as_bytes(),
+        rk,
+        conn_nonce,
+        &seq.to_be_bytes(),
+        &[u8::from(reply)],
+        &skey_floor.to_be_bytes(),
+        &dskey_floor.to_be_bytes(),
     ])
 }
 
@@ -1037,6 +1139,7 @@ fn decode_sig_flexible<const N: usize>(s: &str) -> Option<[u8; N]> {
 /// enforcing optional delegation certificate validation, time window, and revocation state.
 ///
 /// Returns `(device_ed_pub, device_mldsa_pub, effective_fingerprint, optional_delegation_info)`.
+#[inline(never)]
 #[allow(clippy::type_complexity)]
 pub fn verify_identity_assertion_at(
     cfg: &NamespaceConfig,
@@ -1115,6 +1218,56 @@ pub fn verify_identity_assertion(
     verify_identity_assertion_keys(cfg, room_id, peer_id, rk, assertion).map(|(_, _, fp)| fp)
 }
 
+#[inline(never)]
+fn verify_dual_sig(
+    ed_pub: &[u8; ED25519_PUB_LEN],
+    mldsa_pub: &[u8; MLDSA65_PUB_LEN],
+    msg: &[u8; 32],
+    sig: &SkeyIdentitySig,
+) -> bool {
+    let Some(ed_sig): Option<[u8; ED25519_SIG_LEN]> = decode_sig_flexible(&sig.ed_sig) else {
+        return false;
+    };
+    let Some(mldsa_sig): Option<[u8; MLDSA65_SIG_LEN]> = decode_sig_flexible(&sig.mldsa_sig) else {
+        return false;
+    };
+    ed25519_verify(ed_pub, msg, &ed_sig) && mldsa65_verify(mldsa_pub, msg, &mldsa_sig)
+}
+
+/// Verifies both `Ed25519` and `ML-DSA-65` signatures binding a `"hello"` message to
+/// `(room_id, from, to, rk, conn_nonce, seq, reply, skey_floor, dskey_floor)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn verify_hello_session_sig(
+    cfg: &NamespaceConfig,
+    room_id: &str,
+    from: &str,
+    to: &str,
+    rk: &[u8; XWING_PUB_LEN],
+    conn_nonce: &[u8; 16],
+    seq: u64,
+    reply: bool,
+    skey_floor: u64,
+    dskey_floor: u64,
+    ed_pub: &[u8; ED25519_PUB_LEN],
+    mldsa_pub: &[u8; MLDSA65_PUB_LEN],
+    sig: &SkeyIdentitySig,
+) -> bool {
+    let msg = hello_session_binding_msg(
+        cfg,
+        room_id,
+        from,
+        to,
+        rk,
+        conn_nonce,
+        seq,
+        reply,
+        skey_floor,
+        dskey_floor,
+    );
+    verify_dual_sig(ed_pub, mldsa_pub, &msg, sig)
+}
+
 /// Verifies both `Ed25519` and `ML-DSA-65` signatures binding a Sender Key epoch to a peer identity.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_skey_identity_sig(
@@ -1129,14 +1282,8 @@ pub fn verify_skey_identity_sig(
     mldsa_pub: &[u8; MLDSA65_PUB_LEN],
     sig: &SkeyIdentitySig,
 ) -> bool {
-    let Some(ed_sig): Option<[u8; ED25519_SIG_LEN]> = decode_sig_flexible(&sig.ed_sig) else {
-        return false;
-    };
-    let Some(mldsa_sig): Option<[u8; MLDSA65_SIG_LEN]> = decode_sig_flexible(&sig.mldsa_sig) else {
-        return false;
-    };
     let msg = skey_identity_binding_msg(cfg, room_id, peer_id, epoch, gen, counter, spk);
-    ed25519_verify(ed_pub, &msg, &ed_sig) && mldsa65_verify(mldsa_pub, &msg, &mldsa_sig)
+    verify_dual_sig(ed_pub, mldsa_pub, &msg, sig)
 }
 
 /// Verifies both `Ed25519` and `ML-DSA-65` signatures binding a pairwise direct Sender Key epoch.
@@ -1154,14 +1301,8 @@ pub fn verify_dskey_identity_sig(
     mldsa_pub: &[u8; MLDSA65_PUB_LEN],
     sig: &SkeyIdentitySig,
 ) -> bool {
-    let Some(ed_sig): Option<[u8; ED25519_SIG_LEN]> = decode_sig_flexible(&sig.ed_sig) else {
-        return false;
-    };
-    let Some(mldsa_sig): Option<[u8; MLDSA65_SIG_LEN]> = decode_sig_flexible(&sig.mldsa_sig) else {
-        return false;
-    };
     let msg = dskey_identity_binding_msg(cfg, room_id, from, to, epoch, gen, counter, spk);
-    ed25519_verify(ed_pub, &msg, &ed_sig) && mldsa65_verify(mldsa_pub, &msg, &mldsa_sig)
+    verify_dual_sig(ed_pub, mldsa_pub, &msg, sig)
 }
 
 /// Verifies a session bundle identity (standalone or delegated), enforcing `CAP_SESSION`,
