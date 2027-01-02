@@ -1208,6 +1208,18 @@ impl Room {
                             if let Some(ref b) = rtc {
                                 b.close_peer(&peer_id);
                             }
+                            if !refresh_peer_transport(
+                                &peer_id,
+                                engine,
+                                peer_transports_bg,
+                                evt_tx,
+                                close_bg,
+                                closing_bg,
+                            )
+                            .await
+                            {
+                                return false;
+                            }
                         }
                         RoomCommand::EmitPeerVerified {
                             peer_id,

@@ -508,3 +508,202 @@ async fn cancelled_mint_leader_does_not_wedge_provider() {
     assert_eq!(tok.token, "recovered-tok");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+struct RetrustRtcEntry {
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    events: mpsc::UnboundedSender<ap2p_rs::RtcEvent>,
+    paired: Mutex<Option<Arc<RetrustRtcEntry>>>,
+}
+
+struct RetrustRtcBackend {
+    owner: String,
+    hub: Arc<Mutex<HashMap<(String, String), Arc<RetrustRtcEntry>>>>,
+}
+
+impl ap2p_rs::RtcBackend for RetrustRtcBackend {
+    fn create_peer(
+        &self,
+        peer_id: &str,
+        _channel_label: &str,
+        _relay_only: bool,
+        _ice_restart: bool,
+        events: mpsc::UnboundedSender<ap2p_rs::RtcEvent>,
+    ) {
+        let entry = Arc::new(RetrustRtcEntry {
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            events,
+            paired: Mutex::new(None),
+        });
+        self.hub
+            .lock()
+            .unwrap()
+            .insert((self.owner.clone(), peer_id.to_string()), entry);
+    }
+
+    fn create_offer(&self, peer_id: &str) {
+        let offer_sdp = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n";
+        let entry = self
+            .hub
+            .lock()
+            .unwrap()
+            .get(&(self.owner.clone(), peer_id.to_string()))
+            .cloned();
+        if let Some(entry) = entry {
+            if !entry.closed.load(Ordering::SeqCst) {
+                let _ = entry.events.send(ap2p_rs::RtcEvent::LocalOffer {
+                    peer_id: peer_id.to_string(),
+                    sdp: offer_sdp.to_string(),
+                });
+            }
+        }
+    }
+
+    fn create_answer(&self, peer_id: &str, _remote_sdp: &str) {
+        let ans_sdp = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n";
+        let (entry, paired_peer) = {
+            let g = self.hub.lock().unwrap();
+            let e = g.get(&(self.owner.clone(), peer_id.to_string())).cloned();
+            let p = g.get(&(peer_id.to_string(), self.owner.clone())).cloned();
+            (e, p)
+        };
+        let Some(entry) = entry else { return };
+        if entry.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(ref peer) = paired_peer {
+            *entry.paired.lock().unwrap() = Some(peer.clone());
+            *peer.paired.lock().unwrap() = Some(entry.clone());
+        }
+        let _ = entry.events.send(ap2p_rs::RtcEvent::LocalAnswer {
+            peer_id: peer_id.to_string(),
+            sdp: ans_sdp.to_string(),
+        });
+        let hub = self.hub.clone();
+        let owner = self.owner.clone();
+        let remote = peer_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if entry.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = entry.events.send(ap2p_rs::RtcEvent::DcOpen {
+                peer_id: remote.clone(),
+            });
+            if let Some(peer) = paired_peer {
+                let still_current = hub
+                    .lock()
+                    .unwrap()
+                    .get(&(remote, owner.clone()))
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &peer));
+                if still_current && !peer.closed.load(Ordering::SeqCst) {
+                    let _ = peer.events.send(ap2p_rs::RtcEvent::DcOpen {
+                        peer_id: owner,
+                    });
+                }
+            }
+        });
+    }
+
+    fn set_remote_answer(&self, _peer_id: &str, _remote_sdp: &str) {}
+    fn add_ice_candidate(&self, _: &str, _: Option<&str>, _: Option<&str>, _: Option<u32>) {}
+    fn send_text(&self, _peer_id: &str, _text: &str) {}
+    fn send_binary(&self, _peer_id: &str, _data: &[u8]) {}
+
+    fn close_peer(&self, peer_id: &str) {
+        let entry = {
+            let mut g = self.hub.lock().unwrap();
+            let Some(entry) = g.get(&(self.owner.clone(), peer_id.to_string())).cloned() else {
+                return;
+            };
+            if entry.closed.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            g.remove(&(self.owner.clone(), peer_id.to_string()));
+            entry
+        };
+        let peer_to_close = entry.paired.lock().unwrap().take();
+        if let Some(peer) = peer_to_close {
+            if !peer.closed.load(Ordering::SeqCst) {
+                let hub = self.hub.clone();
+                let owner = self.owner.clone();
+                let remote = peer_id.to_string();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let still_current = hub
+                        .lock()
+                        .unwrap()
+                        .get(&(remote, owner.clone()))
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &peer));
+                    if still_current && !peer.closed.load(Ordering::SeqCst) {
+                        let _ = peer.events.send(ap2p_rs::RtcEvent::DcClosed {
+                            peer_id: owner,
+                        });
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_trust_withdraw_and_regrant_emits_transport_events_both_roles() {
+    let (url, server) = start_mock_relay(Arc::new(Mutex::new(None))).await;
+    let cfg = NamespaceConfig::new("org.example.rs-retrust/v1").unwrap();
+    for (idx, x_is_offerer) in [true, false].into_iter().enumerate() {
+        let sec = RoomSecret::from_bytes(vec![0x77 + idx as u8; 32]).unwrap();
+        let (id_x, id_y) = if x_is_offerer {
+            ("0000000000000000000000000000001a", "0000000000000000000000000000002b")
+        } else {
+            ("0000000000000000000000000000002b", "0000000000000000000000000000001a")
+        };
+        let hub = Arc::new(Mutex::new(HashMap::new()));
+        let mut ox = RoomOptions::new(&url, cfg.clone(), sec.clone());
+        ox.peer_id = Some(id_x.to_string());
+        ox.ip_privacy = ap2p_rs::IpPrivacy::TrustedDirect;
+        ox.has_turn_servers = false;
+        ox.rtc = Some(Arc::new(RetrustRtcBackend {
+            owner: id_x.to_string(),
+            hub: hub.clone(),
+        }));
+        ox.allows_direct = Some(Arc::new(|_, _| true));
+
+        let mut oy = RoomOptions::new(&url, cfg.clone(), sec.clone());
+        oy.peer_id = Some(id_y.to_string());
+        oy.ip_privacy = ap2p_rs::IpPrivacy::TrustedDirect;
+        oy.has_turn_servers = false;
+        oy.rtc = Some(Arc::new(RetrustRtcBackend {
+            owner: id_y.to_string(),
+            hub,
+        }));
+        oy.allows_direct = Some(Arc::new(|_, _| true));
+
+        let (rx, mut ex) = Room::connect(ox).await.unwrap();
+        let (ry, mut ey) = Room::connect(oy).await.unwrap();
+
+        let r1 = tokio::time::timeout(Duration::from_secs(3), recv_until(&mut ex, |e| matches!(e, RoomEvent::PeerTransportChanged { peer_id, transport: PeerTransport::Signaling } if peer_id == id_y))).await;
+        assert!(r1.is_ok(), "x_is_offerer={x_is_offerer}: missing X initial signaling");
+        let r2 = tokio::time::timeout(Duration::from_secs(3), recv_until(&mut ex, |e| matches!(e, RoomEvent::PeerTransportChanged { peer_id, transport: PeerTransport::DirectRtc } if peer_id == id_y))).await;
+        assert!(r2.is_ok(), "x_is_offerer={x_is_offerer}: missing X initial direct_rtc");
+        let r3 = tokio::time::timeout(Duration::from_secs(3), recv_until(&mut ey, |e| matches!(e, RoomEvent::PeerTransportChanged { peer_id, transport: PeerTransport::Signaling } if peer_id == id_x))).await;
+        assert!(r3.is_ok(), "x_is_offerer={x_is_offerer}: missing Y initial signaling");
+        let r4 = tokio::time::timeout(Duration::from_secs(3), recv_until(&mut ey, |e| matches!(e, RoomEvent::PeerTransportChanged { peer_id, transport: PeerTransport::DirectRtc } if peer_id == id_x))).await;
+        assert!(r4.is_ok(), "x_is_offerer={x_is_offerer}: missing Y initial direct_rtc");
+
+        let _ = rx.set_peer_direct_trust(id_y, false);
+        let r5 = tokio::time::timeout(Duration::from_secs(3), recv_until(&mut ex, |e| matches!(e, RoomEvent::PeerTransportChanged { peer_id, transport: PeerTransport::Signaling } if peer_id == id_y))).await;
+        assert!(r5.is_ok(), "x_is_offerer={x_is_offerer}: missing X withdraw signaling");
+        let r6 = tokio::time::timeout(Duration::from_secs(3), recv_until(&mut ey, |e| matches!(e, RoomEvent::PeerTransportChanged { peer_id, transport: PeerTransport::Signaling } if peer_id == id_x))).await;
+        assert!(r6.is_ok(), "x_is_offerer={x_is_offerer}: missing Y withdraw signaling");
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let _ = rx.set_peer_direct_trust(id_y, true);
+        let r7 = tokio::time::timeout(Duration::from_secs(3), recv_until(&mut ex, |e| matches!(e, RoomEvent::PeerTransportChanged { peer_id, transport: PeerTransport::DirectRtc } if peer_id == id_y))).await;
+        assert!(r7.is_ok(), "x_is_offerer={x_is_offerer}: missing X regrant direct_rtc");
+        let r8 = tokio::time::timeout(Duration::from_secs(3), recv_until(&mut ey, |e| matches!(e, RoomEvent::PeerTransportChanged { peer_id, transport: PeerTransport::DirectRtc } if peer_id == id_x))).await;
+        assert!(r8.is_ok(), "x_is_offerer={x_is_offerer}: missing Y regrant direct_rtc");
+
+        rx.close().await;
+        ry.close().await;
+    }
+    server.abort();
+}
